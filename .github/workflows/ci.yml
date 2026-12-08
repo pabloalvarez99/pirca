@@ -42,6 +42,7 @@ jobs:
           echo "$(nproc) processors"
           echo "sh is $(readlink -f /bin/sh)"
           /usr/bin/kill --version || true
+          echo "SHA-256 instructions: $(grep -m1 -o -w -E 'sha_ni|sha2' /proc/cpuinfo || echo none)"
           rustc --version
           cargo --version
           df --output=fstype . | tail -1
