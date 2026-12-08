@@ -1,0 +1,23 @@
+[package]
+name = "pirca"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "A transactional shell for AI agents. Every command runs in a kernel-enforced jail and leaves a layer you can diff, undo, fork and replay."
+license = "MIT"
+repository = "https://github.com/pabloalvarez99/pirca"
+readme = "README.md"
+keywords = ["sandbox", "agents", "shell", "overlayfs", "namespaces"]
+categories = ["command-line-utilities", "os::linux-apis"]
+exclude = ["/.github", "/docs/demo"]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
