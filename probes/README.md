@@ -30,3 +30,19 @@ print one line per check and exit with status 1 if any check fails.
 
 The second script takes a running call back through an abort signal, which is how an agent
 built on that SDK stops a command.
+
+## An agent with no other tools
+
+`claude_code_mcp.sh` gives Claude Code a small project whose test fails, and no tools except
+the ones `pirca mcp` serves. The agent's own settings, hooks and memory are left out, and no
+session is saved. The script prints every tool call the agent made and what pirca answered,
+then what the real directory holds before a commit, the diff, and the test run for real after
+`pirca commit`.
+
+```console
+$ probes/claude_code_mcp.sh target/release/pirca haiku
+```
+
+It needs the `claude` program, signed in, and it spends tokens. The run that the top-level
+README quotes was Claude Code 2.1.339 with Claude Haiku 5.5: two calls to `exec`, one to see
+the failure and both files, one to rewrite `calc.py` and run the test.
