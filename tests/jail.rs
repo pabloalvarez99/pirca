@@ -76,3 +76,79 @@ fn a_command_can_write_to_the_terminal_by_name() {
         assert!(screen.lines().any(|shown| shown.trim_end() == line), "{line} is missing:\n{screen}");
     }
 }
+
+#[test]
+fn selftest_tries_what_a_jail_refuses_and_leaves_nothing_behind() {
+    let sandbox = Sandbox::new("selftest");
+    let output = sandbox.pirca(&["selftest"]);
+    let said = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{said}{}", text(&output.stderr));
+    // Nothing is marked NO, and the lines that are there cover every part of the jail.
+    assert!(!said.contains("\n  NO  "), "{said}");
+    for line in [
+        "  ok  a file next to the root directory",
+        "  ok  the home directory",
+        "  ok  the network",
+        "  ok  the root directory",
+        "  ok  capabilities",
+        "  ok  the filter",
+        "  ok  changing the mount table",
+        "  ok  a user namespace inside the jail",
+    ] {
+        assert!(said.contains(&format!("\n{line} ")), "{line:?} is missing:\n{said}");
+    }
+    let held = said.lines().filter(|line| line.starts_with("  ok  ")).count();
+    assert!(said.contains(&format!("\nAll {held} held.\n")), "{said}");
+    // A kernel that cannot fence abstract sockets says so, and does not call it held.
+    let fenced = said.split_whitespace().collect::<Vec<_>>().join(" ").contains("no abstract socket made outside the jail is reached");
+    let socket = said.lines().find(|line| line.contains("an abstract socket made outside the jail")).unwrap();
+    assert_eq!(socket.starts_with("  ok  "), fenced, "{said}");
+    assert_eq!(socket.starts_with("  --  "), !fenced, "{said}");
+
+    // The workspaces it opened are gone, and so is the directory it made for them.
+    assert_eq!(fs::read_dir(sandbox.store.join("ws")).unwrap().count(), 0);
+    assert!(!sandbox.store.join("selftest").exists());
+    assert_eq!(fs::read_dir(&sandbox.root).unwrap().count(), 0);
+}
+
+#[test]
+fn a_command_of_root_has_no_capabilities_either() {
+    let sandbox = Sandbox::new("selftest-root");
+    // `unshare -r` runs pirca as uid 0 of a user namespace, which is how pirca finds itself
+    // when root runs it, in a container for example.
+    let mut as_root = std::process::Command::new("unshare");
+    as_root.arg("-r").arg(env!("CARGO_BIN_EXE_pirca")).arg("selftest").current_dir(&sandbox.root).env("PIRCA_STORE", &sandbox.store).env("HOME", &sandbox.home).env_remove("PIRCA_FAULT");
+    let Ok(output) = as_root.output() else {
+        eprintln!("not checked: there is no `unshare` program here");
+        return;
+    };
+    let said = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{said}{}", text(&output.stderr));
+    assert!(said.contains("the caller's own (uid 0)") && said.contains("\n  ok  capabilities "), "{said}");
+}
+
+#[test]
+fn selftest_says_so_when_the_jail_has_a_hole() {
+    let mut sandbox = Sandbox::new("selftest-hole");
+    // pirca starts the command without its system call filter, as a mistake in it would.
+    sandbox.env.push(("PIRCA_FAULT", "no-filter".into()));
+    let output = sandbox.pirca(&["selftest"]);
+    let said = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{said}{}", text(&output.stderr));
+    for line in ["  NO  the filter", "  NO  changing the mount table", "  NO  typing into the terminal", "  NO  a user namespace inside the jail"] {
+        assert!(said.contains(&format!("\n{line} ")), "{line:?} is missing:\n{said}");
+    }
+    // What does not depend on the filter still holds.
+    assert!(said.contains("\n  ok  a file next to the root directory "), "{said}");
+    assert!(said.contains(" did not hold. They are marked NO.\n"), "{said}");
+}
+
+#[test]
+fn the_half_of_selftest_that_runs_inside_refuses_to_run_anywhere_else() {
+    let sandbox = Sandbox::new("selftest-inside");
+    sandbox.write("kept.txt", "as it was\n");
+    let said = sandbox.fails(&["selftest", "--inside", "jail", "/nowhere", "0:0"], 2);
+    assert!(said.contains("Run `pirca selftest`"), "{said}");
+    assert_eq!(sandbox.read("kept.txt"), "as it was\n");
+    assert_eq!(fs::read_dir(&sandbox.root).unwrap().count(), 1);
+}

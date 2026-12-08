@@ -335,6 +335,56 @@ pub fn set_dumpable(dumpable: bool) -> io::Result<()> {
     cvt(unsafe { prctl(PR_SET_DUMPABLE, dumpable as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) }).map(drop)
 }
 
+/// Gives up every capability of the calling process, for good: neither it nor anything it
+/// starts can be given one again.
+///
+/// A process holds every capability of the user namespace it made, and a process whose uid
+/// is 0 there gets them all back each time it runs a program. The kernel grants nothing
+/// that is not in the bounding set, so the set is emptied first, while the capability to do
+/// that is still held.
+pub fn drop_capabilities() -> io::Result<()> {
+    const PR_CAPBSET_DROP: c_int = 24;
+    const PR_CAP_AMBIENT: c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: c_ulong = 4;
+    const EINVAL: i32 = 22;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_CAPSET: c_long = 126;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_CAPSET: c_long = 91;
+    /// The third version of the call's data has two words per set, for 64 capabilities.
+    const VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Sets {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    for capability in 0..64 as c_ulong {
+        // SAFETY: the option takes one integer argument.
+        if unsafe { prctl(PR_CAPBSET_DROP, capability, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) } != 0 {
+            let error = io::Error::last_os_error();
+            // The kernel says this for a number past the last capability it has.
+            if error.raw_os_error() == Some(EINVAL) {
+                break;
+            }
+            return Err(error);
+        }
+    }
+    // SAFETY: the option takes integer arguments.
+    cvt(unsafe { prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) })?;
+    let header = Header { version: VERSION_3, pid: 0 };
+    let none = [Sets { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    // SAFETY: both pointers refer to live values of the layout this version of the call reads.
+    cvt_long(unsafe { syscall(SYS_CAPSET, &header as *const Header, none.as_ptr()) }).map(drop)
+}
+
 #[repr(C)]
 struct RawRlimit {
     soft: u64,
@@ -1059,6 +1109,74 @@ pub fn landlock_allow_path(ruleset: BorrowedFd, parent: BorrowedFd, access: u64)
 pub fn landlock_restrict(ruleset: BorrowedFd) -> io::Result<()> {
     // SAFETY: the call takes a descriptor and a flags word.
     cvt_long(unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0 as c_uint) }).map(drop)
+}
+
+// ───────────────────────────── what `pirca selftest` tries ─────────────────────────────
+
+/// Makes the system call with this number and every argument zero, and returns what the
+/// kernel answered.
+///
+/// This is for `pirca selftest`, which makes the calls a jail refuses from inside one. Where
+/// a call is not refused, zeros make it fail on its arguments or do nothing outside the
+/// calling process: each call the jail refuses needs a pointer, a path or a descriptor to
+/// act on.
+pub fn call_with_zeros(number: u32) -> io::Result<i64> {
+    // SAFETY: the arguments are integers. The kernel reads no memory through a null pointer.
+    cvt_long(unsafe { syscall(number as c_long, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize) })
+}
+
+/// Tries to start a process in a new user namespace with `clone`, the call libc falls back
+/// to where `clone3` does not exist. `Ok` means the kernel allowed it.
+pub fn clone_into_user_namespace() -> io::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_CLONE: c_long = 56;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_CLONE: c_long = 220;
+    const SIGCHLD: u64 = 17;
+    // SAFETY: with no stack given, the child runs on a copy of this one, as after `fork`.
+    // It makes one call that does not return.
+    let pid = unsafe { syscall(SYS_CLONE, (CLONE_NEWUSER | SIGCHLD) as usize, 0usize, 0usize, 0usize, 0usize) };
+    match pid {
+        0 => exit_now(0),
+        pid if pid > 0 => {
+            // SAFETY: null pointers ask for neither the status nor the resources used.
+            unsafe { wait4(pid as c_int, std::ptr::null_mut(), 0, std::ptr::null_mut()) };
+            Ok(())
+        }
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Makes a request of the terminal driver on standard input, with one zero byte as its data.
+pub fn terminal_request(request: u32) -> io::Result<()> {
+    let byte: c_char = 0;
+    // SAFETY: the pointer refers to a live byte. The two requests this is used for read one.
+    cvt(unsafe { ioctl(0, request as c_ulong, &byte as *const c_char) }).map(drop)
+}
+
+/// Creates a character device node.
+pub fn make_char_device(path: &Path, major: u32, minor: u32) -> io::Result<()> {
+    const S_IFCHR: c_uint = 0o020000;
+    let device = ((major as c_ulong & 0xfff) << 8) | (minor as c_ulong & 0xff);
+    let path = cstr(path)?;
+    // SAFETY: the pointer is a NUL-terminated string that outlives the call.
+    cvt(unsafe { mknod(path.as_ptr(), S_IFCHR | 0o600, device) }).map(drop)
+}
+
+/// Asks for the process id through `int 0x80`, the door the kernel keeps for 32-bit
+/// programs. A filter that judges calls by their 64-bit numbers has to shut that door,
+/// because behind it the same numbers mean other calls. pirca's filter kills the process.
+/// This returns what the kernel answered, to a process that is still there.
+#[cfg(target_arch = "x86_64")]
+pub fn call_through_the_32_bit_door() -> i64 {
+    let answer: i64;
+    // SAFETY: the instruction enters the kernel with a call number in rax and comes back with
+    // the answer there. Number 20 behind this door is getpid, which takes nothing and changes
+    // nothing. The registers the kernel may leave changed are named.
+    unsafe {
+        core::arch::asm!("int 0x80", inlateout("rax") 20i64 => answer, lateout("rcx") _, lateout("r8") _, lateout("r9") _, lateout("r10") _, lateout("r11") _, options(nostack));
+    }
+    answer
 }
 
 // ───────────────────────────── CPU instructions ─────────────────────────────

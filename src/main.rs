@@ -13,6 +13,7 @@ mod json;
 mod mcp;
 mod ops;
 mod policy;
+mod selftest;
 mod shell;
 mod show;
 mod store;

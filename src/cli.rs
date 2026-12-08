@@ -15,6 +15,7 @@ use crate::ops::step::Io;
 use crate::ops::replay::{self, ReplayRequest};
 use crate::ops::{self, commit, diff, nav, race, step, verify};
 use crate::policy;
+use crate::selftest;
 use crate::show;
 use crate::store::journal::{exit_to_json, LayerRef, Program};
 use crate::store::tree::{Status, MAIN};
@@ -62,7 +63,7 @@ pub struct Within<'a> {
 
 /// Verbs that are not called from within the shell or by the MCP server. Both run a command
 /// in their own way, and neither starts a second one of itself.
-const NOT_WITHIN: &[&str] = &["run", "exec", "race", "replay", "shell", "mcp"];
+const NOT_WITHIN: &[&str] = &["run", "exec", "race", "replay", "shell", "mcp", "selftest"];
 
 struct Flag {
     name: &'static str,
@@ -163,6 +164,7 @@ const VERBS: &[Verb] = &[
     Verb { name: "verify", synopsis: "", about: "Read every layer again and compare it with what the journal recorded", flags: &["--head"], takes_command: false, call: check },
     Verb { name: "discard", synopsis: "", about: "End the workspace and drop every change", flags: &[], takes_command: false, call: discard },
     Verb { name: "ls", synopsis: "", about: "List every open workspace", flags: &[], takes_command: false, call: list },
+    Verb { name: "selftest", synopsis: "", about: "Try, from inside a jail on this machine, what a jail is there to refuse", flags: &[], takes_command: false, call: test_the_jail },
 ];
 
 /// The arguments of one verb, parsed.
@@ -306,6 +308,8 @@ fn dispatch(args: &[String]) -> Result<i32> {
             }
             return Ok(0);
         }
+        // The half of `selftest` that runs inside its jail. It is not a verb for people.
+        "selftest" if args.get(1).is_some_and(|arg| arg == "--inside") => return Ok(selftest::inside(&args[2..])),
         "version" | "--version" | "-V" => {
             println!("pirca {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
@@ -953,6 +957,13 @@ fn show_policy(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let names: Vec<&str> = tree.opened.env.iter().map(|(name, _)| name.as_str()).collect();
     say!(out, "environment  {}", names.join(" "));
     Ok(0)
+}
+
+fn test_the_jail(invocation: &Invocation, _: &mut String) -> Result<i32> {
+    if !invocation.plain.is_empty() {
+        return Err(Error::new(Kind::Usage, "`pirca selftest` takes no arguments"));
+    }
+    selftest::run(&Store::locate()?)
 }
 
 fn run_again(invocation: &Invocation, _: &mut String) -> Result<i32> {

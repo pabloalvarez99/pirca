@@ -126,6 +126,10 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
     // its memory.
     sys::set_dumpable(false).stage("limits", || "dumpable".into())?;
 
+    // Everything that takes a capability is done. Init gives them all up, and the command
+    // starts without any, also when the caller is root and the command's uid is 0.
+    sys::drop_capabilities().stage("limits", || "capabilities".into())?;
+
     // Pid 1 only receives signals it asks for. Blocking them and reading a descriptor needs no
     // handler, so no code here runs in signal context.
     let watched = sys::SigSet::empty().with(sys::SIGTERM).with(sys::SIGCHLD);
@@ -160,7 +164,9 @@ fn start_command(exec: &Exec, command_mask: sys::SigSet, fence: Option<&Fence>) 
         if let Some(fence) = fence {
             fence.close().stage("landlock", || "putting the rules in force".into())?;
         }
-        sys::install_seccomp_filter(&seccomp::filter()).stage("seccomp", String::new)?;
+        if !crash::fault("no-filter") {
+            sys::install_seccomp_filter(&seccomp::filter()).stage("seccomp", String::new)?;
+        }
         Ok(())
     })();
     if let Err(failure) = result {

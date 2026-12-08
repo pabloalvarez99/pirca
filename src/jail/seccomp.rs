@@ -12,7 +12,7 @@
 //! ```text
 //! wrong architecture         -> kill the process
 //! x32 call (x86_64 only)     -> ENOSYS
-//! a call in DENIED           -> its errno
+//! a call in REFUSED          -> its errno
 //! clone, unshare             -> EPERM when they ask for a new user namespace
 //! ioctl                      -> EPERM for TIOCSTI and TIOCLINUX
 //! anything else              -> allowed
@@ -51,71 +51,94 @@ const THIS_ARCH: u32 = 0xC000_00B7;
 const X32_BIT: u32 = 0x4000_0000;
 
 const CLONE_NEWUSER: u32 = 0x1000_0000;
-const TIOCSTI: u32 = 0x5412;
-const TIOCLINUX: u32 = 0x541C;
+/// Puts a byte into the terminal's input, as if it had been typed.
+pub const TIOCSTI: u32 = 0x5412;
+/// The Linux console's own requests. One of them pastes the screen selection into the input.
+pub const TIOCLINUX: u32 = 0x541C;
 
 /// A system call with its number on each architecture and the error it gets in the jail.
-struct Denied {
-    name: &'static str,
+pub struct Denied {
+    pub name: &'static str,
     x86_64: u32,
     aarch64: u32,
-    errno: i32,
+    pub errno: i32,
+}
+
+/// Calls that are refused for one reason.
+pub struct Group {
+    /// What the calls do, to follow the words "the jail refuses".
+    pub what: &'static str,
+    pub calls: &'static [Denied],
 }
 
 const fn deny(name: &'static str, x86_64: u32, aarch64: u32, errno: i32) -> Denied {
     Denied { name, x86_64, aarch64, errno }
 }
 
-/// Every call the jail refuses outright. This table is the single list: the filter, the tests
-/// and `pirca selftest` all read it.
-const DENIED: &[Denied] = &[
-    // Changing the mount table. The jail's view is final.
-    deny("mount", 165, 40, EPERM),
-    deny("umount2", 166, 39, EPERM),
-    deny("pivot_root", 155, 41, EPERM),
-    deny("open_tree", 428, 428, EPERM),
-    deny("move_mount", 429, 429, EPERM),
-    deny("fsopen", 430, 430, EPERM),
-    deny("fsconfig", 431, 431, EPERM),
-    deny("fsmount", 432, 432, EPERM),
-    deny("fspick", 433, 433, EPERM),
-    deny("mount_setattr", 442, 442, EPERM),
-    // Joining another namespace.
-    deny("setns", 308, 268, EPERM),
-    // Loading code into the kernel, or replacing it.
-    deny("init_module", 175, 105, EPERM),
-    deny("finit_module", 313, 273, EPERM),
-    deny("delete_module", 176, 106, EPERM),
-    deny("kexec_load", 246, 104, EPERM),
-    deny("kexec_file_load", 320, 294, EPERM),
-    deny("bpf", 321, 280, EPERM),
-    // Large kernel interfaces with a history of privilege escalation.
-    deny("perf_event_open", 298, 241, EPERM),
-    deny("userfaultfd", 323, 282, EPERM),
-    deny("open_by_handle_at", 304, 265, EPERM),
+/// Every call the jail refuses outright. This table is the single list: the filter is
+/// assembled from it, and `pirca selftest` makes each call in it from inside a jail.
+pub const REFUSED: &[Group] = &[
+    // The jail's view is final.
+    Group {
+        what: "changing the mount table",
+        calls: &[
+            deny("mount", 165, 40, EPERM),
+            deny("umount2", 166, 39, EPERM),
+            deny("pivot_root", 155, 41, EPERM),
+            deny("open_tree", 428, 428, EPERM),
+            deny("move_mount", 429, 429, EPERM),
+            deny("fsopen", 430, 430, EPERM),
+            deny("fsconfig", 431, 431, EPERM),
+            deny("fsmount", 432, 432, EPERM),
+            deny("fspick", 433, 433, EPERM),
+            deny("mount_setattr", 442, 442, EPERM),
+        ],
+    },
+    Group { what: "joining another namespace", calls: &[deny("setns", 308, 268, EPERM)] },
+    Group {
+        what: "loading code into the kernel",
+        calls: &[
+            deny("init_module", 175, 105, EPERM),
+            deny("finit_module", 313, 273, EPERM),
+            deny("delete_module", 176, 106, EPERM),
+            deny("kexec_load", 246, 104, EPERM),
+            deny("kexec_file_load", 320, 294, EPERM),
+            deny("bpf", 321, 280, EPERM),
+        ],
+    },
+    Group {
+        what: "interfaces with a history of escalation",
+        calls: &[deny("perf_event_open", 298, 241, EPERM), deny("userfaultfd", 323, 282, EPERM), deny("open_by_handle_at", 304, 265, EPERM)],
+    },
     // The kernel keyring is not fully separated by namespaces.
-    deny("add_key", 248, 217, EPERM),
-    deny("request_key", 249, 218, EPERM),
-    deny("keyctl", 250, 219, EPERM),
-    // Machine-wide state.
-    deny("swapon", 167, 224, EPERM),
-    deny("swapoff", 168, 225, EPERM),
-    deny("reboot", 169, 142, EPERM),
-    deny("acct", 163, 89, EPERM),
-    deny("quotactl", 179, 60, EPERM),
-    deny("settimeofday", 164, 170, EPERM),
-    deny("clock_settime", 227, 112, EPERM),
-    deny("adjtimex", 159, 171, EPERM),
-    deny("clock_adjtime", 305, 266, EPERM),
-    // clone3 takes its flags through a pointer, which a filter cannot read. Answering "no such
-    // call" makes libc fall back to clone, whose flags are inspected below.
-    deny("clone3", 435, 435, ENOSYS),
-    // io_uring performs I/O that never passes through this filter. Runtimes that use it fall
-    // back to ordinary calls when it is missing.
-    deny("io_uring_setup", 425, 425, ENOSYS),
-    deny("io_uring_enter", 426, 426, ENOSYS),
-    deny("io_uring_register", 427, 427, ENOSYS),
+    Group { what: "the kernel keyring", calls: &[deny("add_key", 248, 217, EPERM), deny("request_key", 249, 218, EPERM), deny("keyctl", 250, 219, EPERM)] },
+    Group {
+        what: "the state of the whole machine",
+        calls: &[
+            deny("swapon", 167, 224, EPERM),
+            deny("swapoff", 168, 225, EPERM),
+            deny("reboot", 169, 142, EPERM),
+            deny("acct", 163, 89, EPERM),
+            deny("quotactl", 179, 60, EPERM),
+            deny("settimeofday", 164, 170, EPERM),
+            deny("clock_settime", 227, 112, EPERM),
+            deny("adjtimex", 159, 171, EPERM),
+            deny("clock_adjtime", 305, 266, EPERM),
+        ],
+    },
+    // These answer as if they did not exist. clone3 takes its flags through a pointer, which
+    // a filter cannot read. Answering "no such call" makes libc fall back to clone, whose
+    // flags are inspected below. io_uring performs I/O that never passes through this filter.
+    // Runtimes that use it fall back to ordinary calls when it is missing.
+    Group {
+        what: "calls a filter cannot see into",
+        calls: &[deny("clone3", 435, 435, ENOSYS), deny("io_uring_setup", 425, 425, ENOSYS), deny("io_uring_enter", 426, 426, ENOSYS), deny("io_uring_register", 427, 427, ENOSYS)],
+    },
 ];
+
+fn denied() -> impl Iterator<Item = &'static Denied> {
+    REFUSED.iter().flat_map(|group| group.calls)
+}
 
 #[cfg(target_arch = "x86_64")]
 const CLONE: u32 = 56;
@@ -131,18 +154,13 @@ const IOCTL: u32 = 16;
 const IOCTL: u32 = 29;
 
 impl Denied {
-    fn number(&self) -> u32 {
+    pub fn number(&self) -> u32 {
         if cfg!(target_arch = "x86_64") {
             self.x86_64
         } else {
             self.aarch64
         }
     }
-}
-
-/// The names of the refused calls, for `pirca selftest` and the documentation.
-pub fn denied_names() -> impl Iterator<Item = &'static str> {
-    DENIED.iter().map(|call| call.name)
 }
 
 fn op(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
@@ -161,7 +179,7 @@ pub fn filter() -> Vec<SockFilter> {
         program.push(op(JUMP_IF_AT_LEAST, 0, 1, X32_BIT));
         program.push(op(RETURN, 0, 0, errno(ENOSYS)));
     }
-    for call in DENIED {
+    for call in denied() {
         program.push(op(JUMP_IF_EQUAL, 0, 1, call.number()));
         program.push(op(RETURN, 0, 0, errno(call.errno)));
     }
@@ -256,7 +274,7 @@ mod tests {
 
     #[test]
     fn every_denied_call_gets_its_errno() {
-        for call in DENIED {
+        for call in denied() {
             assert_eq!(verdict(Call::new(call.number(), &[])), errno(call.errno), "{}", call.name);
         }
     }
@@ -286,7 +304,7 @@ mod tests {
     fn calls_after_an_argument_check_still_see_the_call_number() {
         // The clone and ioctl blocks overwrite the accumulator. A call that falls through them
         // must still be compared by number, and one that matches nothing must be allowed.
-        let highest = DENIED.iter().map(Denied::number).max().unwrap();
+        let highest = denied().map(Denied::number).max().unwrap();
         assert_eq!(verdict(Call::new(highest + 1, &[CLONE_NEWUSER as u64, TIOCSTI as u64])), ALLOW);
         assert_eq!(verdict(Call::new(IOCTL, &[CLONE_NEWUSER as u64, 0])), ALLOW);
     }
@@ -319,7 +337,7 @@ mod tests {
 
     #[test]
     fn no_call_is_listed_twice() {
-        let mut numbers: Vec<u32> = DENIED.iter().map(Denied::number).chain([CLONE, UNSHARE, IOCTL]).collect();
+        let mut numbers: Vec<u32> = denied().map(Denied::number).chain([CLONE, UNSHARE, IOCTL]).collect();
         numbers.sort_unstable();
         let before = numbers.len();
         numbers.dedup();

@@ -19,7 +19,7 @@
 
 mod fence;
 mod init;
-mod seccomp;
+pub mod seccomp;
 
 pub use fence::{support as fence_support, Support as FenceSupport};
 
