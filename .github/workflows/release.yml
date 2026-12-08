@@ -1,0 +1,80 @@
+name: release
+
+# A tag that starts with "v" builds a static binary for each architecture, tries the jail with
+# that very binary, and attaches it to the release of the tag. Started by hand, it does all of
+# that except the release, which is how a change to this file is tried.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  binary:
+    name: binary (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Let an unprivileged user create user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # musl is linked into the program, so the binary runs on any distribution.
+      - name: Build a static binary
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+          file "target/$TARGET/release/pirca"
+          ls -l "target/$TARGET/release/pirca"
+
+      - name: Try the jail with the binary that ships
+        run: |
+          "target/$TARGET/release/pirca" selftest
+          sudo "target/$TARGET/release/pirca" selftest
+
+      - name: Use it once from start to end
+        run: |
+          pirca=$PWD/target/$TARGET/release/pirca
+          work=$(mktemp -d)
+          cd "$work"
+          echo one > kept.txt
+          "$pirca" exec --root . 'rm kept.txt; echo two > made.txt'
+          test -f kept.txt && test ! -e made.txt
+          "$pirca" undo
+          "$pirca" exec 'echo two > made.txt'
+          "$pirca" verify
+          "$pirca" commit
+          test "$(cat made.txt)" = two && test "$(cat kept.txt)" = one
+
+      - name: Pack
+        run: |
+          name=pirca-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux
+          mkdir "$name"
+          cp "target/$TARGET/release/pirca" README.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          echo "PACKED=$name.tar.gz" >> "$GITHUB_ENV"
+
+      # Two jobs reach this step, and the first one creates the release.
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "pirca $GITHUB_REF_NAME" \
+            --notes "Static binaries for Linux on x86-64 and aarch64. Each archive has its SHA-256 beside it. \`pirca selftest\` tries the jail on your machine." \
+            || gh release view "$GITHUB_REF_NAME" > /dev/null
+          gh release upload "$GITHUB_REF_NAME" "$PACKED" "$PACKED.sha256" --clobber
