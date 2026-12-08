@@ -40,10 +40,13 @@ jobs:
           file "target/$TARGET/release/pirca"
           ls -l "target/$TARGET/release/pirca"
 
+      # Root's jail reaches what root owns and what everyone may use, and the checkout is in a
+      # home directory that is closed to others. So root runs a copy that root owns.
       - name: Try the jail with the binary that ships
         run: |
           "target/$TARGET/release/pirca" selftest
-          sudo "target/$TARGET/release/pirca" selftest
+          sudo install -m 0755 "target/$TARGET/release/pirca" /usr/local/bin/pirca
+          sudo -H /usr/local/bin/pirca selftest
 
       - name: Use it once from start to end
         run: |

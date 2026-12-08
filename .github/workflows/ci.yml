@@ -39,6 +39,9 @@ jobs:
       - name: Show the machine
         run: |
           uname -srm
+          echo "$(nproc) processors"
+          echo "sh is $(readlink -f /bin/sh)"
+          /usr/bin/kill --version || true
           rustc --version
           cargo --version
           df --output=fstype . | tail -1
@@ -63,9 +66,24 @@ jobs:
         run: target/release/pirca selftest
 
       # Only root gets past the file modes that guard the kernel's settings in /proc, so only
-      # this run opens the read-only covers over them.
+      # this run opens the read-only covers over them. Root's jail reaches what root owns and
+      # what everyone may use, and the checkout is in a home directory that is closed to
+      # others. So root runs a copy of the program that root owns.
       - name: Try it again as root
-        run: sudo target/release/pirca selftest
+        run: |
+          sudo install -m 0755 target/release/pirca /usr/local/bin/pirca
+          sudo -H /usr/local/bin/pirca selftest
+
+      - name: Root is told what its jail cannot reach
+        run: |
+          mkdir -m 0700 closed
+          cp target/release/pirca closed/pirca
+          if sudo -H closed/pirca selftest 2> refused.txt; then
+            echo "root's jail entered a directory that its owner closed to everyone else"
+            exit 1
+          fi
+          cat refused.txt
+          grep -q "^Root started pirca" refused.txt
 
   msrv:
     name: build with the oldest Rust the manifest allows
