@@ -146,8 +146,11 @@ impl StepReport {
 /// handler until the program replaces the process, and a Ctrl-C that arrives in between is
 /// taken by the handler and lost. The status is kept in a positional parameter, which no
 /// setting of the line can export.
-const SHELL_WRAPPER: &str = r##"cd -- "$2" 2>/dev/null || printf 'pirca: %s is gone, so this runs in %s\n' "$2" "$PWD" >&2
-eval "$1" 3>&-
+///
+/// The `eval` stands on the wrapper's first line. bash numbers the lines of what it evaluates
+/// from the line the `eval` is on, so an error in the third line of what was given says
+/// "line 3".
+const SHELL_WRAPPER: &str = r##"cd -- "$2" 2>/dev/null || printf 'pirca: %s is gone, so this runs in %s\n' "$2" "$PWD" >&2; eval "$1" 3>&-
 set -- "$?"
 { printf '%s\0' "$PWD"; env -0; } 2>/dev/null >&3
 exit "$1""##;

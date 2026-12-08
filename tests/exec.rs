@@ -34,6 +34,18 @@ fn a_line_runs_where_the_last_one_left_off() {
 }
 
 #[test]
+fn an_error_names_the_line_by_its_number_in_what_was_given() {
+    if !["/bin/bash", "/usr/bin/bash"].iter().any(|bash| std::path::Path::new(bash).exists()) {
+        eprintln!("not checked: there is no bash here, and other shells word this their own way");
+        return;
+    }
+    let sandbox = Sandbox::new("line-number");
+    let output = sandbox.pirca(&["exec", "--root", ".", "true\ntrue\necho hi > /nonexistent/x"]);
+    // The wrapper that runs the line has lines of its own, and they are not counted.
+    assert!(text(&output.stderr).contains("line 3: /nonexistent/x: No such file or directory"), "{}", text(&output.stderr));
+}
+
+#[test]
 fn a_line_that_ends_itself_leaves_the_shell_where_it_was() {
     let sandbox = Sandbox::new("exec-exit");
     sandbox.write("src/lib.rs", "pub fn f() {}\n");
