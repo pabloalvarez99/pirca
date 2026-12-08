@@ -143,7 +143,19 @@ fn resolve_existing(path: &Path, flag: &str) -> Result<String> {
     let resolved = path
         .canonicalize()
         .context(|| format!("{flag} {}", path.display()))?;
-    text(&resolved)
+    part_of_the_machine(text(&resolved)?, flag)
+}
+
+/// A path that a flag names has to be a part of the machine. The top of it would lie over the
+/// view itself: over the fresh `/proc`, the private home and the layers of the root directory.
+fn part_of_the_machine(path: String, flag: &str) -> Result<String> {
+    if path == "/" {
+        return Err(Error::new(
+            Kind::Refused,
+            format!("{flag} /: the top of the machine cannot be part of a view, because it would cover the view itself. Name the directories the commands need."),
+        ));
+    }
+    Ok(path)
 }
 
 /// Decides the policy and the starting environment of a new workspace on `root`.
@@ -196,6 +208,7 @@ pub fn resolve(root: &Path, request: &Request) -> Result<(Policy, Vec<(String, S
                 std::path::absolute(path)
                     .context(|| format!("--mask {}", path.display()))
                     .and_then(|path| text(&path))
+                    .and_then(|path| part_of_the_machine(path, "--mask"))
             })
             .collect::<Result<_>>()?,
     };

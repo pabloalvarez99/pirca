@@ -932,6 +932,24 @@ fn a_workspace_opened_for_a_command_that_could_not_run_is_closed_again() {
 }
 
 #[test]
+fn the_top_of_the_machine_cannot_be_added_to_a_view() {
+    let sandbox = Sandbox::new("whole-machine");
+    sandbox.write("a.txt", "a\n");
+    // A bind of `/` would lie over the fresh `/proc`, the private home and the layers of the
+    // root directory, and the commands would then write to the real files.
+    for flag in ["--ro", "--share", "--mask"] {
+        let refused = sandbox.fails(&["run", "--root", ".", flag, "/", "--", "true"], 125);
+        assert!(
+            refused.contains(&format!(
+                "{flag} /: the top of the machine cannot be part of a view"
+            )),
+            "{refused}"
+        );
+    }
+    assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"));
+}
+
+#[test]
 fn a_command_may_ask_again_for_what_the_open_workspace_gives_and_not_for_more() {
     let sandbox = Sandbox::new("policy-again");
     let extra = sandbox.beside("extra");
