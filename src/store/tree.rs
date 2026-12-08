@@ -6,7 +6,7 @@
 //!
 //! The fold is where the journal is validated. Code that holds a [`Tree`] can trust it.
 
-use super::journal::{Event, LayerRef, Opened, Program, Record, ShellState, StateId, Step};
+use super::journal::{Event, Opened, Program, Record, ShellState, StateId, Step};
 use crate::error::{Error, Kind, Result};
 use crate::hash::Digest;
 use std::collections::{BTreeMap, HashMap};
@@ -152,11 +152,6 @@ impl Tree {
         path
     }
 
-    /// The layers that make up a state, newest first.
-    pub fn chain(&self, node: usize) -> Vec<&LayerRef> {
-        self.ancestry(node).into_iter().filter_map(|index| self.nodes[index].step.as_ref()?.layer.as_ref()).collect()
-    }
-
     /// The directory and environment a shell line starts with at this state: what the nearest
     /// earlier shell line left behind, or the root directory and the workspace's environment.
     pub fn shell(&self, node: usize) -> ShellState {
@@ -172,30 +167,17 @@ impl Tree {
         self.ancestry(node).into_iter().any(|index| matches!(self.nodes[index].step.as_ref().map(|step| &step.program), Some(Program::Shell(_))))
     }
 
-    pub fn children(&self, node: usize) -> Vec<usize> {
-        (0..self.nodes.len()).filter(|index| self.nodes[*index].parent == Some(node)).collect()
-    }
-
     /// The state that follows `node` for a head that moves forward: the one the head last
     /// came back from. A state can have several that follow it, and after a race most of
     /// them are states the head never was on: the lanes that lost, and the judge's steps.
     pub fn next(&self, head: &str, node: usize) -> Option<usize> {
         self.trail.get(head)?.get(&node).copied()
     }
-
-    pub fn is_ancestor(&self, ancestor: usize, of: usize) -> bool {
-        self.ancestry(of).contains(&ancestor)
-    }
-
-    /// Every layer some state uses.
-    pub fn layers(&self) -> impl Iterator<Item = &LayerRef> {
-        self.nodes.iter().filter_map(|node| node.step.as_ref()?.layer.as_ref())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::journal::{encode, Keep, Program, NO_PREVIOUS};
+    use super::super::journal::{encode, Keep, LayerRef, Program, NO_PREVIOUS};
     use super::*;
     use crate::jail::{Exit, Network, Usage};
     use crate::policy::Policy;
@@ -245,8 +227,13 @@ mod tests {
         }
     }
 
+    /// The layers that make up a state, newest first.
     fn chain_ids(tree: &Tree, node: usize) -> Vec<&str> {
-        tree.chain(node).iter().map(|layer| layer.id.as_str()).collect()
+        tree.ancestry(node).into_iter().filter_map(|index| tree.nodes[index].step.as_ref()?.layer.as_ref()).map(|layer| layer.id.as_str()).collect()
+    }
+
+    fn children(tree: &Tree, node: usize) -> Vec<usize> {
+        (0..tree.nodes.len()).filter(|index| tree.nodes[*index].parent == Some(node)).collect()
     }
 
     #[test]
@@ -270,7 +257,7 @@ mod tests {
         log.step(MAIN, a, Some("c"), None);
         let tree = log.tree();
         assert_eq!(chain_ids(&tree, tree.head(MAIN).unwrap()), ["c", "a"]);
-        assert_eq!(tree.children(1), [2, 3]);
+        assert_eq!(children(&tree, 1), [2, 3]);
         assert_eq!(chain_ids(&tree, 2), ["b", "a"], "the undone state is still there");
     }
 
@@ -285,7 +272,7 @@ mod tests {
         let after = log.step(MAIN, won, Some("more"), None);
         log.push(Event::Moved { head: "lane".into(), to: a });
         log.step("lane", a, Some("three"), None);
-        assert_eq!(log.tree().children(1), [2, 3, 5]);
+        assert_eq!(children(&log.tree(), 1), [2, 3, 5]);
         // The head has not come back from any of them, so none follows for it.
         assert_eq!(log.tree().next(MAIN, 1), None);
 
@@ -314,8 +301,8 @@ mod tests {
         let tree = log.tree();
         assert_eq!(chain_ids(&tree, tree.head("lane").unwrap()), ["l", "a"]);
         assert_eq!(chain_ids(&tree, tree.head(MAIN).unwrap()), ["m", "a"]);
-        assert!(tree.is_ancestor(1, tree.head("lane").unwrap()));
-        assert!(!tree.is_ancestor(tree.head(MAIN).unwrap(), tree.head("lane").unwrap()));
+        assert!(tree.ancestry(tree.head("lane").unwrap()).contains(&1));
+        assert!(!tree.ancestry(tree.head("lane").unwrap()).contains(&tree.head(MAIN).unwrap()));
     }
 
     #[test]

@@ -74,15 +74,6 @@ impl Entry {
     }
 }
 
-/// What a layer holds at `path`, or `None` when it says nothing about it.
-pub fn entry(path: &Path) -> io::Result<Option<Entry>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Entry::read(path, path.file_name().unwrap_or_default().to_os_string(), &meta).map(Some),
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// The entries of one directory of a layer, sorted by name.
 pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();

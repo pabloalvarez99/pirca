@@ -9,8 +9,6 @@
 //! system call numbers appear only for calls that libc does not wrap, and all but `pivot_root`
 //! have the same number on every architecture pirca supports.
 #![allow(unsafe_code)]
-// Later milestones use the rest. This line goes when they land.
-#![allow(dead_code)]
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString, OsStr};
 use std::fs::File;
@@ -834,7 +832,9 @@ pub fn attach_mount(mount: BorrowedFd, target: BorrowedFd) -> io::Result<()> {
 // ───────────────────────────── files ─────────────────────────────
 
 /// Creates the character device 0:0 that overlayfs reads as "this name is deleted".
-/// The kernel lets unprivileged users create this one device.
+/// The kernel lets unprivileged users create this one device. pirca itself never makes one:
+/// the kernel does, in the layer of a step that deletes a file. The tests build layers by hand.
+#[cfg(test)]
 pub fn make_whiteout(path: &Path) -> io::Result<()> {
     const S_IFCHR: c_uint = 0o020000;
     let path = cstr(path)?;
