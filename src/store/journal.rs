@@ -150,7 +150,8 @@ fn strings_to_json(items: &[String]) -> Json {
     Json::Array(items.iter().map(|item| item.as_str().into()).collect())
 }
 
-fn exit_to_json(exit: Exit) -> Json {
+/// How a command ended, in the form the journal and every machine-readable result use.
+pub fn exit_to_json(exit: Exit) -> Json {
     match exit {
         Exit::Code(code) => Json::object([("code", code.into())]),
         Exit::Signal(signal) => Json::object([("signal", signal.into())]),

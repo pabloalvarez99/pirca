@@ -2,6 +2,7 @@
 //! needs, reads the journal, does its work and appends what happened. Callers never sequence
 //! those parts themselves. The command line, the shell and the MCP server all call these.
 
+pub mod capture;
 pub mod commit;
 pub mod diff;
 pub mod nav;

@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! E<TAB>stage<TAB>errno<TAB>detail    the jail could not be built, or the command could not start
+//! R                                    the jail is built and the command starts now
 //! X<TAB>code                           the command exited
 //! S<TAB>signal                         the command was killed by a signal
 //! ```
@@ -110,6 +111,8 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
     sys::block_signals(&watched).stage("init", || "signal mask".into())?;
     let signals = sys::signal_fd(&watched).stage("init", || "signal descriptor".into())?;
 
+    // The time limit of a command counts from here, not from the building of its jail.
+    let _ = writeln!(report, "R");
     match sys::clone3(0).stage("init", || "fork".into())? {
         sys::Fork::Child => {
             let failure = start_command(exec, command_mask);

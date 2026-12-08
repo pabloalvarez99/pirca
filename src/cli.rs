@@ -4,15 +4,17 @@
 //! flag is declared in exactly one place.
 
 use crate::error::{Error, Kind, Result};
-use crate::jail::{NoSink, Stdio};
+use crate::json::Json;
+use crate::ops::capture::{self, Channel};
 use crate::ops::diff::{Counts, Paint, Span};
+use crate::ops::step::Io;
 use crate::ops::{self, commit, diff, nav, step};
 use crate::policy;
 use crate::show;
 use crate::store::journal::Program;
 use crate::store::tree::{Status, MAIN};
 use crate::store::{now_ms, Store, Workspace};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -51,6 +53,8 @@ const FLAGS: &[Flag] = &[
     Flag { name: "--step", value: Some("STEP"), about: "show what this one step changed, instead of everything a commit would write" },
     Flag { name: "--summary", value: None, about: "list the changed paths without their content" },
     Flag { name: "--force", value: None, about: "write over real files that changed after the steps that replaced them" },
+    Flag { name: "--json", value: None, about: "print the result as one JSON object on standard output, with the command's output inside it" },
+    Flag { name: "--max-output", value: Some("BYTES"), about: "with --json, how much of each output stream to include (default 16384)" },
 ];
 
 const VERBS: &[Verb] = &[
@@ -62,6 +66,15 @@ const VERBS: &[Verb] = &[
         takes_command: true,
         call: run,
     },
+    Verb {
+        name: "exec",
+        synopsis: "[options] [--] LINE | COMMAND ARG...",
+        about: "Run a shell line as one step, where the last one left off, and record its output",
+        flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout", "--atomic", "--json", "--max-output"],
+        takes_command: true,
+        call: exec,
+    },
+    Verb { name: "output", synopsis: "STEP", about: "Print what the command of a step printed", flags: &[], takes_command: false, call: output },
     Verb { name: "status", synopsis: "", about: "Show the workspace that covers this directory and what a commit would write", flags: &["--head"], takes_command: false, call: status },
     Verb { name: "diff", synopsis: "[--step STEP] [--summary] [PATH...]", about: "Show the changes as a patch", flags: &["--head", "--step", "--summary"], takes_command: false, call: show_diff },
     Verb { name: "commit", synopsis: "[--force]", about: "Write the head's state to the real directory and end the workspace", flags: &["--head", "--force"], takes_command: false, call: commit_head },
@@ -259,30 +272,118 @@ fn current() -> Result<Workspace> {
 
 // ───────────────────────────── verbs ─────────────────────────────
 
+/// The workspace a `run` or an `exec` acts on, opened if there is none yet.
+fn workspace_for(invocation: &Invocation, cwd: &Path) -> Result<Workspace> {
+    let root = invocation.value("--root").map(Path::new);
+    let (workspace, opened) = ops::find_or_open(&Store::locate()?, cwd, root, &invocation.policy_request()?)?;
+    if opened {
+        eprintln!("pirca: opened a workspace on {}", workspace.root.display());
+    }
+    Ok(workspace)
+}
+
 fn run(invocation: &Invocation) -> Result<i32> {
     if invocation.command.is_empty() {
         return Err(Error::new(Kind::Usage, "nothing to run. Usage: pirca run [options] COMMAND [ARG...]"));
     }
-    let store = Store::locate()?;
     let cwd = here()?;
-    let root = invocation.value("--root").map(Path::new);
-    let (workspace, opened) = ops::find_or_open(&store, &cwd, root, &invocation.policy_request()?)?;
-    if opened {
-        eprintln!("pirca: opened a workspace on {}", workspace.root.display());
-    }
+    let workspace = workspace_for(invocation, &cwd)?;
     let cwd = if cwd.starts_with(&workspace.root) { cwd } else { workspace.root.clone() };
     let request = step::StepRequest {
         head: invocation.head().to_string(),
         program: Program::Argv(invocation.command.clone()),
         cwd: Some(cwd),
-        stdio: Stdio::Inherit,
+        io: Io::Terminal,
         timeout: invocation.timeout()?,
         atomic: invocation.has("--atomic"),
-        output: None,
     };
-    let report = step::step(&workspace, request, &mut NoSink)?;
+    let report = step::step(&workspace, request)?;
     eprintln!("pirca: {}", step_summary(&report, &workspace.root));
     Ok(report.exit.status())
+}
+
+/// One argument as a shell word that means exactly that argument.
+fn shell_word(arg: &str) -> String {
+    let plain = !arg.is_empty() && arg.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&byte));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// The shell line an `exec` runs. One argument is a line, taken as written. Several are a
+/// command and its arguments, and each is quoted so that the shell passes it on unchanged.
+fn shell_line(command: &[String]) -> Result<String> {
+    match command {
+        [] => Err(Error::new(Kind::Usage, "nothing to run. Usage: pirca exec [options] LINE")),
+        [line] => Ok(line.clone()),
+        words => Ok(words.iter().map(|word| shell_word(word)).collect::<Vec<_>>().join(" ")),
+    }
+}
+
+const DEFAULT_MAX_OUTPUT: usize = 16 * 1024;
+
+fn exec(invocation: &Invocation) -> Result<i32> {
+    let json = invocation.has("--json");
+    let ran: Result<i32> = (|| {
+        let line = shell_line(&invocation.command)?;
+        let max_output = invocation.number("--max-output")?.unwrap_or(DEFAULT_MAX_OUTPUT);
+        let workspace = workspace_for(invocation, &here()?)?;
+        let request = step::StepRequest {
+            head: invocation.head().to_string(),
+            program: Program::Shell(line),
+            cwd: None,
+            io: Io::Recorded { echo: !json },
+            timeout: invocation.timeout()?,
+            atomic: invocation.has("--atomic"),
+        };
+        let report = step::step(&workspace, request)?;
+        if json {
+            println!("{}", report.to_json(max_output)?);
+            return Ok(0);
+        }
+        eprintln!("pirca: {}", step_summary(&report, &workspace.root));
+        Ok(report.exit.status())
+    })();
+    match ran {
+        // With --json the caller reads one object from standard output whatever happened.
+        Err(error) if json => {
+            println!("{}", Json::object([("error", Json::object([("kind", error.kind.name().into()), ("message", error.message.as_str().into())]))]));
+            Ok(error.exit_code())
+        }
+        other => other,
+    }
+}
+
+fn output(invocation: &Invocation) -> Result<i32> {
+    let workspace = current()?;
+    let tree = workspace.load()?;
+    let number: usize = invocation.name("the step number")?.parse().map_err(|_| Error::new(Kind::Usage, "the step must be a number"))?;
+    let step = tree.nodes.get(number).and_then(|node| node.step.as_ref()).ok_or_else(|| Error::new(Kind::Usage, format!("there is no step {number}. Steps go from 1 to {}.", tree.nodes.len() - 1)))?;
+    let recorded = step.output.as_ref().ok_or_else(|| Error::new(Kind::Usage, format!("step {number} ran attached to a terminal, so its output was not recorded. `pirca exec` records it.")))?;
+    for (channel, total) in [(Channel::Stdout, recorded.stdout_bytes), (Channel::Stderr, recorded.stderr_bytes)] {
+        let path = capture::path(&workspace.out_dir(), &recorded.id, channel);
+        let mut file = std::fs::File::open(&path).map_err(|error| Error::new(Kind::Io, format!("opening {}: {error}", path.display())))?;
+        let mut to: Box<dyn Write> = match channel {
+            Channel::Stdout => Box::new(std::io::stdout().lock()),
+            Channel::Stderr => Box::new(std::io::stderr().lock()),
+        };
+        let (mut buffer, mut stored) = (vec![0u8; 64 * 1024], 0u64);
+        loop {
+            let count = file.read(&mut buffer).map_err(|error| Error::new(Kind::Io, format!("reading {}: {error}", path.display())))?;
+            // A reader that stops early, such as `head`, is not an error.
+            if count == 0 || to.write_all(&buffer[..count]).is_err() {
+                break;
+            }
+            stored += count as u64;
+        }
+        let _ = to.flush();
+        if file.metadata().is_ok_and(|metadata| metadata.len() == stored) && stored < total {
+            eprintln!("pirca: the command wrote {} to {}, and only the first {} were stored.", show::bytes(total), channel.name(), show::bytes(stored));
+        }
+    }
+    Ok(0)
 }
 
 /// One line that says what a step did and that the real directory is as it was.
@@ -405,7 +506,7 @@ fn log(invocation: &Invocation) -> Result<i32> {
     let mut shown: Vec<usize> = if invocation.has("--all") { (0..tree.nodes.len()).collect() } else { tree.ancestry(head) };
     shown.sort_unstable();
     let now = now_ms();
-    println!("  step  parent  when      result                time     files  command");
+    println!("  step  parent  when      result                    time     files  command");
     for number in shown {
         let node = &tree.nodes[number];
         let heads: Vec<&str> = tree.heads.iter().filter(|(_, at)| **at == number).map(|(name, _)| name.as_str()).collect();
@@ -421,7 +522,7 @@ fn log(invocation: &Invocation) -> Result<i32> {
             ),
         };
         let names = if heads.is_empty() { String::new() } else { format!("  [{}]", heads.join(", ")) };
-        println!("{marker} {number:>4}  {parent:>6}  {:<8}  {result:<20}  {time:>7}  {changed:>5}  {command}{names}", show::ago(node.at_ms, now));
+        println!("{marker} {number:>4}  {parent:>6}  {:<8}  {result:<24}  {time:>7}  {changed:>5}  {command}{names}", show::ago(node.at_ms, now));
     }
     Ok(0)
 }

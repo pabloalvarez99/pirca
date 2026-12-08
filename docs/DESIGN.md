@@ -60,6 +60,16 @@ An agent gets the same shell as tools, over the Model Context Protocol:
 
 The agent calls `exec`, reads the result, and calls `undo` when a step made things worse.
 
+A script, or an agent that only has a shell, calls the same thing from the command line. Each
+call is one step, and the next one starts in the directory the last one ended in:
+
+```console
+$ pirca exec --json 'cd api && cargo test -q'
+{"step":4,"exit":{"code":101},"status":101,"stdout":"...","stderr":"...","truncated":true,
+ "wrote":3,"deleted":0,"rolled_back":false,"cwd":"/home/you/code/app/api","wall_ms":8211}
+$ pirca output 4 | less
+```
+
 An orchestrator runs four attempts from the same state and keeps the one that passes:
 
 ```console
@@ -268,6 +278,28 @@ they are not versioned. Toolchain directories such as `~/.cargo` appear as overl
 stay in the workspace. `undo` does not rewind any of them. Making them transactional would
 multiply the layers per step for state that is cache by nature.
 
+### The shell an agent calls lives in the journal
+
+An agent does not hold a terminal open. It makes separate calls, and each `exec` runs one line
+in a jail of its own. The shell that connects them is data. The line runs through a wrapper
+that reports, on a pipe the line itself cannot reach, the directory and the exported variables
+it ended with. The step records them, and the next line starts there. The state belongs to the
+step and not to a process, so `undo` rewinds the shell with the files, and a fork continues
+with a shell of its own. A line that is killed reports nothing, and the shell stays as it was.
+
+A captured command reads from `/dev/null`, so a line that waits for input ends instead of
+hanging. Its output goes to two files in the workspace as it arrives, up to 64 MiB a stream.
+What `exec --json` returns is bounded. A stream that does not fit comes back as its beginning
+and its end, cut at line breaks, around one line that says how much is missing and that
+`pirca output STEP` prints it all. An agent that receives a megabyte of build log loses the
+context it needed to act on it.
+
+Two details came from running it on a loaded machine. The time limit of a command first counted
+from the creation of the jail, and a 0.4 s limit expired before the command printed its first
+line. Init now reports the moment the command starts, and the limit counts from there. And when
+the reader of `pirca exec` goes away, as in `pirca exec yes | head`, pirca stops the command
+and reports the status a shell would, 141.
+
 ### One binary crate
 
 The code started as a library with a thin binary. It is now a binary only. A library exports
@@ -303,5 +335,5 @@ dead code is a warning the day it dies.
 
 ## Next implementation step
 
-`exec`, the form of `run` an agent calls: output captured and bounded, a time limit, and a JSON
-result. Then the interactive shell and the MCP server on top of it.
+The interactive shell, with its own line editor, and the MCP server. Both are thin. They call
+the same step that `exec` calls.

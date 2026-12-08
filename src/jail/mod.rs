@@ -115,6 +115,13 @@ pub enum Stdio {
 pub trait Sink {
     fn stdout(&mut self, bytes: &[u8]);
     fn stderr(&mut self, bytes: &[u8]);
+
+    /// True once nobody is listening any more, for example because the pipe that pirca was
+    /// writing to closed. The command is then stopped, as a shell stops the left side of a
+    /// pipeline when the right side ends.
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
 /// A sink for callers that inherit the terminal and so capture nothing.
@@ -223,7 +230,8 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
 
     let mut watch = Watch {
         pid,
-        deadline: exec.timeout.map(|limit| started + limit),
+        limit: exec.timeout,
+        deadline: None,
         kill_at: None,
         forced: None,
         interactive: exec.stdio == Stdio::Inherit,
@@ -252,6 +260,10 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
 /// What the supervising side tracks while the jail runs.
 struct Watch {
     pid: sys::Pid,
+    /// How long the command may run.
+    limit: Option<Duration>,
+    /// When that time is up. Set when init reports that the command starts, so that a slow
+    /// machine does not spend the command's time on building the jail.
     deadline: Option<Instant>,
     /// Set once the jail has been asked to stop. At this instant it is killed.
     kill_at: Option<Instant>,
@@ -315,6 +327,9 @@ impl Watch {
                     }
                 }
             }
+            if sink.gone() && self.forced.is_none() && ended.is_none() {
+                self.stop(Exit::Interrupted(sys::SIGPIPE), Instant::now());
+            }
             if fds[SIGNALS].is_ready() {
                 while let Some(signal) = sys::read_signal(signals.as_fd())? {
                     // At a terminal, the keys that send INT and QUIT reach the command directly,
@@ -348,7 +363,12 @@ impl Watch {
                 let room = SIDE_CHANNEL_LIMIT.saturating_sub(self.side_channel.len());
                 self.side_channel.extend_from_slice(&bytes[..bytes.len().min(room)]);
             }
-            _ => self.report.extend_from_slice(bytes),
+            _ => {
+                self.report.extend_from_slice(bytes);
+                if self.deadline.is_none() && self.report.split(|byte| *byte == b'\n').any(|line| line == b"R") {
+                    self.deadline = self.limit.map(|limit| Instant::now() + limit);
+                }
+            }
         }
     }
 }
@@ -370,7 +390,7 @@ fn explain_clone_failure(error: std::io::Error) -> Error {
              On Ubuntu 24.04 and later: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n\
              On Debian and others:      sudo sysctl -w kernel.unprivileged_userns_clone=1"
         }
-        Some(sys::ENOSYS) => "\nThe kernel is too old or filters clone3. pirca needs Linux 5.15 or later.",
+        Some(sys::ENOSYS) => "\nThe kernel is too old or filters clone3. pirca needs Linux 5.12 or later.",
         _ => "",
     };
     Error::new(Kind::Unsupported, format!("cannot create the jail's namespaces: {error}{hint}"))

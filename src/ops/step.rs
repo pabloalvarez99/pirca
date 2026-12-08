@@ -1,26 +1,36 @@
 //! Running one command as one step.
 
+use super::capture::{Captured, Recorder};
 use super::require_open;
-use crate::error::{Error, Kind, Result};
-use crate::jail::{self, Exec, Exit, Sink, Stdio, Usage};
+use crate::error::{Context, Error, Kind, Result};
+use crate::jail::{self, Exec, Exit, NoSink, Stdio, Usage};
+use crate::json::Json;
 use crate::policy::{self, Dirs, Scratch};
-use crate::store::journal::{Event, LayerRef, Output, Program, ShellState, Step};
-use crate::store::{layer, Workspace};
+use crate::store::journal::{exit_to_json, Event, LayerRef, Output, Program, ShellState, Step};
+use crate::store::{layer, random_name, Workspace};
 use crate::sys;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How a step's command is connected to the outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Io {
+    /// The command uses pirca's own input and output, for example a terminal.
+    Terminal,
+    /// The command reads nothing, and its output is stored with the step. With `echo`, the
+    /// output is also copied to pirca's own as it arrives.
+    Recorded { echo: bool },
+}
 
 pub struct StepRequest {
     pub head: String,
     pub program: Program,
     /// Where the command starts. `None` means where the head's shell is.
     pub cwd: Option<PathBuf>,
-    pub stdio: Stdio,
+    pub io: Io,
     pub timeout: Option<Duration>,
     /// Keep nothing the command changed unless it exits with status 0.
     pub atomic: bool,
-    /// Where the captured output was stored, if the caller stored it.
-    pub output: Option<Output>,
 }
 
 #[derive(Clone, Debug)]
@@ -32,12 +42,48 @@ pub struct StepReport {
     pub layer: Option<LayerRef>,
     /// True when the command changed files and `atomic` dropped them.
     pub rolled_back: bool,
+    /// What the command printed, when the request asked to record it.
+    pub output: Option<Captured>,
+    /// The directory the head's shell is in after this step.
+    pub cwd: String,
 }
 
-/// A shell line runs through this wrapper. The line is evaluated in the same shell that then
-/// reports, on descriptor 3, the directory and the exported variables it ended with, each
-/// terminated by a NUL byte. Descriptor 3 is closed while the line itself runs.
-const SHELL_WRAPPER: &str = r#"trap '__pirca_status=$?; { printf "%s\0" "$PWD"; env -0; } >&3 2>/dev/null; exit $__pirca_status' EXIT; eval "$1" 3>&-"#;
+impl StepReport {
+    /// The report as one JSON object, the form `exec --json` prints and the MCP server
+    /// returns. Each output stream is cut to about `max_output` bytes.
+    pub fn to_json(&self, max_output: usize) -> Result<Json> {
+        let mut fields = vec![("step", Json::from(self.number as u64)), ("exit", exit_to_json(self.exit)), ("status", Json::from(self.exit.status() as i64))];
+        let mut truncated = false;
+        if let Some(captured) = &self.output {
+            for (name, stream) in [("stdout", &captured.stdout), ("stderr", &captured.stderr)] {
+                let bounded = stream.bounded(max_output, self.number).context(|| format!("reading {}", stream.path.display()))?;
+                truncated |= bounded.truncated;
+                fields.push((name, bounded.text.into()));
+            }
+        }
+        let (wrote, deleted) = self.layer.as_ref().map_or((0, 0), |layer| (layer.written, layer.deleted));
+        fields.extend([
+            ("truncated", truncated.into()),
+            ("wrote", wrote.into()),
+            ("deleted", deleted.into()),
+            ("rolled_back", self.rolled_back.into()),
+            ("cwd", self.cwd.as_str().into()),
+            ("wall_ms", self.usage.wall_ms.into()),
+        ]);
+        Ok(Json::object(fields))
+    }
+}
+
+/// A shell line runs through this wrapper, which gets the line and the directory to start in.
+///
+/// The shell that evaluates the line is the one that then reports, on descriptor 3, the
+/// directory and the exported variables it ended with, each terminated by a NUL byte.
+/// Descriptor 3 is closed while the line itself runs. A line that is killed reports nothing,
+/// and the shell's state stays as it was. The directory to start in can be gone, because an
+/// earlier line removed it. The line then runs where the shell already is, and says so.
+const SHELL_WRAPPER: &str = r#"trap '__pirca_status=$?; { printf "%s\0" "$PWD"; env -0; } 2>/dev/null >&3; exit $__pirca_status' EXIT
+cd -- "$2" 2>/dev/null || printf 'pirca: %s is gone, so this runs in %s\n' "$2" "$PWD" >&2
+eval "$1" 3>&-"#;
 
 /// Variables the shell sets by itself on every run. They are not part of what a line changed.
 const SHELL_NOISE: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "TERM"];
@@ -102,7 +148,7 @@ pub(crate) fn tick_after(entered: u64) -> u64 {
 /// the result as a new state.
 ///
 /// If the jail cannot be built the command never runs and nothing is recorded.
-pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) -> Result<StepReport> {
+pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     let entered = precise_clock_us();
     let display = request.program.display();
     let _lock = workspace.lock_head(&request.head, &display)?;
@@ -114,6 +160,7 @@ pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) ->
     let chain: Vec<String> = tree.chain(at).iter().map(|layer| layer.id.clone()).collect();
     let shell = tree.shell(at);
     let cwd = request.cwd.clone().unwrap_or_else(|| PathBuf::from(&shell.cwd));
+    let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
 
     let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir());
     let mut upper = PathBuf::new();
@@ -126,21 +173,40 @@ pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) ->
         Scratch::Toolchain(index) => workspace.scratch(&request.head, &format!("tool-{index}"), true),
     })?;
 
+    let (stdio, mut recorder) = match request.io {
+        Io::Terminal => (Stdio::Inherit, None),
+        Io::Recorded { echo } => (Stdio::Capture, Some(Recorder::create(&workspace.out_dir(), &random_name(8)?, echo)?)),
+    };
     let mut env = shell.env.clone();
-    let term = match request.stdio {
+    let term = match stdio {
         Stdio::Inherit => std::env::var("TERM").unwrap_or_else(|_| "dumb".into()),
         Stdio::Capture => "dumb".into(),
     };
     env.push(("TERM".into(), term));
-    let (argv, is_shell) = match &request.program {
-        Program::Shell(line) => (vec![shell_program().to_string(), "-c".into(), SHELL_WRAPPER.into(), "pirca".into(), line.clone()], true),
-        Program::Argv(argv) => (argv.clone(), false),
+    // A shell line starts in the root and changes directory itself, so that a directory that
+    // no longer exists is something the shell reports and not a jail that cannot be built.
+    let (argv, start_in, is_shell) = match &request.program {
+        Program::Shell(line) => (vec![shell_program().to_string(), "-c".into(), SHELL_WRAPPER.into(), "pirca".into(), line.clone(), cwd_text.clone()], workspace.root.clone(), true),
+        Program::Argv(argv) => (argv.clone(), cwd.clone(), false),
     };
-    let exec = Exec { argv, env, cwd: cwd.clone(), stdio: request.stdio, side_channel: is_shell, timeout: request.timeout };
+    let exec = Exec { argv, env, cwd: start_in, stdio, side_channel: is_shell, timeout: request.timeout };
     let started_us = tick_after(entered);
-    let outcome = jail::run(&spec, &exec, sink);
+    let outcome = match &mut recorder {
+        Some(recorder) => jail::run(&spec, &exec, recorder),
+        None => jail::run(&spec, &exec, &mut NoSink),
+    };
     workspace.tidy(&request.head);
-    let outcome = outcome?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The command never ran, so there is no step and no output to keep.
+            if let Some(recorder) = recorder {
+                recorder.abandon();
+            }
+            return Err(error);
+        }
+    };
+    let output = recorder.map(Recorder::finish);
 
     let sealed = layer::seal(&upper)?;
     let keep = !request.atomic || outcome.exit.succeeded();
@@ -151,8 +217,9 @@ pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) ->
     let rolled_back = sealed.is_some() && !keep;
 
     let new_shell = if is_shell { parse_shell_state(&outcome.side_channel).filter(|state| *state != shell) } else { None };
-    let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
-    let step = Step { head: request.head.clone(), parent, program: request.program, cwd: cwd_text, started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: request.output };
+    let ends_in = new_shell.as_ref().map_or(shell.cwd.clone(), |state| state.cwd.clone());
+    let recorded = output.as_ref().map(|captured| Output { id: captured.id.clone(), stdout_bytes: captured.stdout.total, stderr_bytes: captured.stderr.total });
+    let step = Step { head: request.head.clone(), parent, program: request.program, cwd: cwd_text, started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: recorded };
     let (tree, ()) = workspace.transact(|tree| {
         // The head lock is held, so nothing else can have moved this head. Checking costs
         // nothing and turns a broken assumption into an error instead of a wrong journal.
@@ -162,7 +229,7 @@ pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) ->
         Ok((vec![Event::Stepped(step)], ()))
     })?;
     let number = tree.head(&request.head)?;
-    Ok(StepReport { number, exit: outcome.exit, usage: outcome.usage, layer, rolled_back })
+    Ok(StepReport { number, exit: outcome.exit, usage: outcome.usage, layer, rolled_back, output, cwd: ends_in })
 }
 
 #[cfg(test)]

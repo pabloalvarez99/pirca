@@ -111,14 +111,20 @@ fn random_session(sandbox: &Sandbox, seed: u64, limits: Limits, listing: &str) -
     sandbox.step_ok(listing)
 }
 
-fn seeds() -> u64 {
-    std::env::var("PIRCA_MODEL_SEEDS").ok().and_then(|text| text.parse().ok()).unwrap_or(12)
+/// The seeds a test runs. `PIRCA_MODEL_SEEDS` says how many, counted from `first`.
+/// `PIRCA_MODEL_SEED` names a single one, which is how a failure is run again.
+fn seeds(first: u64) -> std::ops::Range<u64> {
+    let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse::<u64>().ok());
+    match number("PIRCA_MODEL_SEED") {
+        Some(seed) => seed..seed + 1,
+        None => first..first + number("PIRCA_MODEL_SEEDS").unwrap_or(12),
+    }
 }
 
 #[test]
 fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
     let limits = Limits { binary: true, pipes: true, odd_modes: true };
-    for seed in 0..seeds() {
+    for seed in seeds(0) {
         let sandbox = Sandbox::new("model");
         let in_jail = random_session(&sandbox, seed, limits, LISTING);
         let summary = sandbox.ok(&["diff", "--summary"]);
@@ -136,7 +142,7 @@ fn the_patch_applied_by_git_gives_what_the_jail_showed() {
         return;
     }
     let limits = Limits { binary: false, pipes: false, odd_modes: false };
-    for seed in 100..100 + seeds() {
+    for seed in seeds(100) {
         let sandbox = Sandbox::new("patch");
         let in_jail = random_session(&sandbox, seed, limits, PATCH_LISTING);
         let patch = sandbox.ok(&["diff"]);
@@ -145,8 +151,12 @@ fn the_patch_applied_by_git_gives_what_the_jail_showed() {
         let copy = sandbox.beside("copy");
         sandbox.outside(&sandbox.root, &format!("cp -a . '{}'", copy.display()));
         std::fs::write(sandbox.beside("changes.patch"), &patch).unwrap();
-        let applied = sandbox.outside(&copy, "git init -q . && git apply --whitespace=nowarn ../changes.patch 2>&1; echo status=$?");
-        assert!(applied.ends_with("status=0\n"), "seed {seed}: git refused the patch: {applied}\n{patch}");
+        // A session can end where it began, for example after a `goto 0`, or change only
+        // directories. The patch is then empty, and git calls an empty patch an error.
+        if !patch.is_empty() {
+            let applied = sandbox.outside(&copy, "git init -q . && git apply --whitespace=nowarn ../changes.patch 2>&1; echo status=$?");
+            assert!(applied.ends_with("status=0\n"), "seed {seed}: git refused the patch: {applied}\n{patch}");
+        }
         assert_eq!(in_jail, sandbox.outside(&copy, PATCH_LISTING), "seed {seed}: the patch does not describe the jail's state\n{patch}");
         sandbox.ok(&["discard"]);
     }

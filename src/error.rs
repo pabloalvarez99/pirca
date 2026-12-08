@@ -32,6 +32,25 @@ pub enum Kind {
     Io,
 }
 
+impl Kind {
+    /// The name of the kind in machine-readable output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Usage => "usage",
+            Kind::NoWorkspace => "no_workspace",
+            Kind::Busy => "busy",
+            Kind::Conflict => "conflict",
+            Kind::Refused => "refused",
+            Kind::Unsupported => "unsupported",
+            Kind::Jail => "jail",
+            Kind::CommandNotFound => "command_not_found",
+            Kind::CommandNotRunnable => "command_not_runnable",
+            Kind::Corrupt => "corrupt",
+            Kind::Io => "io",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Error {
     pub kind: Kind,
