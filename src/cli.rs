@@ -669,6 +669,20 @@ fn verb_help(verb: &Verb) -> String {
     if verb.flags.contains(&"--allow-commit") {
         text.push_str(&format!("\nWith --timeout, a command of the agent that names no limit of its own gets this one.\nWithout it, that limit is {} seconds.\n", mcp::DEFAULT_TIMEOUT.as_secs()));
     }
+    if verb.flags.contains(&"--atomic") {
+        text.push_str(
+            "\nThe exit status is the command's own, or 128 plus the signal that ended it. It is\n\
+             127 when the command is not found, 126 when it cannot be run, 2 for a mistake in the\n\
+             arguments and 125 for any other failure of pirca itself.\n",
+        );
+    }
+    if verb.flags.contains(&"--max-output") {
+        text.push_str(
+            "With --json the exit status is 0 whenever the step ran, and the object holds the\n\
+             command's status. A failure of pirca itself is an object too, with its kind and\n\
+             its message.\n",
+        );
+    }
     if verb.flags.contains(&"--judge") {
         text.push_str(
             "\nEvery lane starts from the head's state and runs the line with PIRCA_LANE set to its\n\
