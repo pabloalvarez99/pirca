@@ -121,7 +121,15 @@ fn alone(dir: &Path) -> io::Result<File> {
 
 /// The layers and the squash to mount for `state`. Builds a squash when the state has more
 /// layers than one mount is given and none that is on disk will do.
-pub fn below(workspace: &Workspace, tree: &Tree, state: usize) -> Result<Below> {
+///
+/// A squash is built from every layer behind it, so `whole` is asked first whether they are
+/// all there. A squash that is on disk was built from them, and is taken as it is.
+pub fn below(
+    workspace: &Workspace,
+    tree: &Tree,
+    state: usize,
+    whole: &dyn Fn() -> Result<()>,
+) -> Result<Below> {
     let (most, apart) = limits();
     // The steps behind the state that changed something, newest first.
     let steps: Vec<(usize, &str)> = tree
@@ -166,18 +174,22 @@ pub fn below(workspace: &Workspace, tree: &Tree, state: usize) -> Result<Below> 
         }
         Ok(None)
     };
-    let found = (|| -> io::Result<(usize, Held)> {
-        if let Some(found) = usable()? {
-            return Ok(found);
+    let combining = || format!("combining the layers behind step {state}");
+    let (kept, held) = match usable().context(combining)? {
+        Some(found) => found,
+        None => {
+            let _alone = alone(&dir).context(combining)?;
+            // Another process may have built one while this waited to be alone.
+            match usable().context(combining)? {
+                Some(found) => found,
+                None => {
+                    whole()?;
+                    let built = build(workspace, tree, steps[apart].0, &dir);
+                    (apart, built.context(combining)?)
+                }
+            }
         }
-        let _alone = alone(&dir)?;
-        // Another process may have built one while this waited to be alone.
-        if let Some(found) = usable()? {
-            return Ok(found);
-        }
-        Ok((apart, build(workspace, tree, steps[apart].0, &dir)?))
-    })();
-    let (kept, held) = found.context(|| format!("combining the layers behind step {state}"))?;
+    };
     Ok(Below {
         layers: newest(kept),
         squash: Some(held),

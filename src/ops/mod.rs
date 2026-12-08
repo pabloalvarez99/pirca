@@ -248,16 +248,32 @@ pub fn drop_unused(workspace: &Workspace) -> bool {
     dropped.is_ok() && workspace.archive().is_ok()
 }
 
-/// Checks that every layer of a state is still on disk. pirca does not flush layers, so a
+/// Checks that the layers of a state are still on disk. pirca does not flush layers, so a
 /// crash can lose one. The error names the last step that is whole, where work can go on.
-pub fn require_layers(workspace: &Workspace, tree: &Tree, state: usize) -> Result<()> {
-    let lost = tree.ancestry(state).into_iter().rev().find(|number| {
-        tree.nodes[*number]
-            .step
-            .as_ref()
-            .and_then(|step| step.layer.as_ref())
-            .is_some_and(|layer| !workspace.layer_dir(&layer.id).is_dir())
-    });
+///
+/// `newest` limits the check to that many of the newest layers. A step mounts no more than
+/// those when a squash stands for the older ones, and a crash loses the newest layers first.
+/// Without the limit every command would look at one directory for each step behind it.
+pub fn require_layers(
+    workspace: &Workspace,
+    tree: &Tree,
+    state: usize,
+    newest: Option<usize>,
+) -> Result<()> {
+    let layered: Vec<(usize, &str)> = tree
+        .ancestry(state)
+        .into_iter()
+        .filter_map(|number| {
+            let layer = tree.nodes[number].step.as_ref()?.layer.as_ref()?;
+            Some((number, layer.id.as_str()))
+        })
+        .take(newest.unwrap_or(usize::MAX))
+        .collect();
+    let lost = layered
+        .iter()
+        .rev()
+        .find(|(_, id)| !workspace.layer_dir(id).is_dir())
+        .map(|(number, _)| *number);
     let Some(lost) = lost else { return Ok(()) };
     let whole = tree.nodes[lost].parent.unwrap_or(0);
     Err(Error::new(

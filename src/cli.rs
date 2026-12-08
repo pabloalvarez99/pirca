@@ -1254,7 +1254,7 @@ fn status(invocation: &Invocation, out: &mut String) -> Result<i32> {
     }
     say!(out);
 
-    ops::require_layers(&workspace, &tree, head)?;
+    ops::require_layers(&workspace, &tree, head, None)?;
     let changes = diff::changes(&workspace, &tree, Span::Since(head), &[])?;
     let conflicts = commit::conflicts(&changes);
     let paint = Paint {
@@ -1354,7 +1354,7 @@ fn show_diff(invocation: &Invocation, out: &mut String) -> Result<i32> {
         None => Span::Since(tree.head(invocation.head())?),
     };
     let (Span::Step(state) | Span::Since(state)) = span;
-    ops::require_layers(&workspace, &tree, state)?;
+    ops::require_layers(&workspace, &tree, state, None)?;
     let under = under_root(&workspace.root, &invocation.dir()?, &invocation.plain)?;
     let changes = diff::changes(&workspace, &tree, span, &under)?;
     let paint = Paint {

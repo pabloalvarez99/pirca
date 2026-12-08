@@ -85,7 +85,7 @@ pub fn commit(workspace: &Workspace, head: &str, force: bool) -> Result<Report> 
     }
     })?;
     let state = tree.head(head)?;
-    require_layers(workspace, &tree, state)?;
+    require_layers(workspace, &tree, state, None)?;
     let changes = view::changes(
         &View::base(&workspace.root),
         &View::at(workspace, &tree, state)?,

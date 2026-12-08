@@ -318,8 +318,10 @@ pub(super) fn run_on(
             "the command holds a NUL character, and no program can be given one in its arguments",
         ));
     }
-    super::require_layers(workspace, tree, at)?;
-    let below = squash::below(workspace, tree, at)?;
+    let below = squash::below(workspace, tree, at, &|| {
+        super::require_layers(workspace, tree, at, None)
+    })?;
+    super::require_layers(workspace, tree, at, Some(below.layers.len()))?;
     let shell = tree.shell(at);
     let cwd =
         start_dir.unwrap_or_else(|| shell_dir(tree, at, &workspace.root, caller_dir.as_deref()));

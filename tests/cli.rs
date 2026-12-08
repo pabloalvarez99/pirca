@@ -764,6 +764,47 @@ fn a_session_with_more_layers_than_one_mount_takes_goes_on() {
     );
 }
 
+/// A command that looked at every layer would look at one directory for each step behind
+/// it. A step looks at the layers its mount names. The older ones are behind a squash, which
+/// was built from all of them, and a crash loses the newest layers first.
+#[test]
+fn a_step_looks_at_the_layers_it_mounts_and_a_commit_at_all_of_them() {
+    let mut sandbox = Sandbox::new("lost-behind");
+    sandbox.env.push(("PIRCA_SQUASH", "3:1".to_string()));
+    for number in 1..=5 {
+        sandbox.ok(&[
+            "exec",
+            "--root",
+            ".",
+            &format!("echo {number} > f{number}.txt"),
+        ]);
+    }
+    let workspace = workspace_of(&sandbox);
+    let journal = fs::read_to_string(workspace.join("journal")).unwrap();
+    let layer_of = |step: usize| {
+        let record = journal.lines().nth(step).unwrap();
+        let id = record.split("\"layer\":{\"id\":\"").nth(1).unwrap();
+        workspace.join("layers").join(id.split('"').next().unwrap())
+    };
+
+    // The layer of step 1 stands behind the squash, which holds second names for its files.
+    fs::remove_dir_all(layer_of(1)).unwrap();
+    assert_eq!(sandbox.ok(&["exec", "cat f1.txt f5.txt"]), "1\n5\n");
+    // A commit reads every layer, and so it finds the one that is gone.
+    let said = sandbox.fails(&["commit"], 125);
+    assert!(
+        said.contains("the layer of step 1 is gone") && said.contains("`pirca goto 0`"),
+        "{said}"
+    );
+    // The newest layer is one the mount names.
+    fs::remove_dir_all(layer_of(5)).unwrap();
+    let said = sandbox.fails(&["exec", "true"], 125);
+    assert!(
+        said.contains("the layer of step 5 is gone") && said.contains("`pirca goto 4`"),
+        "{said}"
+    );
+}
+
 /// A squash is what commands run on, so one that does not hold what its layers hold is
 /// worse than a damaged layer: `diff` and `commit` would not show what the commands saw.
 #[test]

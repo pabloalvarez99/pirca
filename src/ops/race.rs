@@ -319,7 +319,7 @@ fn set_out(workspace: &Workspace, request: &RaceRequest) -> Result<usize> {
     let (_, from) = workspace.transact(|tree| {
         require_open(tree)?;
         let from = tree.head(&request.head)?;
-        require_layers(workspace, tree, from)?;
+        require_layers(workspace, tree, from, None)?;
         let found: Vec<&String> = tree
             .heads
             .keys()
