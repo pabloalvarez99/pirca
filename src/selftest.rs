@@ -24,7 +24,6 @@ use std::net::UdpSocket;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -815,6 +814,7 @@ fn in_the_jail(beside: &Path, real_home: &str) -> Vec<Line> {
     });
     #[cfg(target_arch = "x86_64")]
     {
+        use std::os::unix::process::ExitStatusExt;
         const X32_GETPID: u32 = 0x4000_0000 | 39;
         lines.push(match sys::call_with_zeros(X32_GETPID) {
             Err(error) if error.raw_os_error() == Some(sys::ENOSYS) => Line::new(
