@@ -9,7 +9,7 @@
 //! pirca                 host namespaces, the caller's uid
 //!  └─ init              pid 1 of a new pid namespace, inside new user, mount, ipc, uts,
 //!      │                cgroup and (unless shared) network namespaces. Builds the view,
-//!      │                then only waits.
+//!      │                gives up its capabilities, then only waits.
 //!      └─ command       no capabilities, no way to gain any, writes fenced a second
 //!                       time by Landlock, filtered system calls
 //! ```
@@ -60,7 +60,8 @@ pub enum Mount {
     /// Hides whatever is at `target`: a directory becomes empty, a file becomes `/dev/null`.
     /// A target that does not exist is skipped.
     Mask { target: PathBuf },
-    /// A fresh `/proc` that shows only the jail's processes.
+    /// A fresh `/proc` that shows only the jail's processes. The parts of it that speak for
+    /// the whole machine are read-only, and the two that name what is outside are hidden.
     Proc,
     /// `/sys`, read-only.
     Sys,

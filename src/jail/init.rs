@@ -352,6 +352,17 @@ fn checked(path: &Path) -> Step<&Path> {
     }
 }
 
+/// The parts of `/proc` that speak for the whole machine and can be written: the kernel's
+/// settings, the file that reboots it, the routing of interrupts, the buses. File modes are
+/// all that guards them, and modes let root in. When root runs pirca its commands are root
+/// too, without a capability and still with root's files. So each of these is mounted over
+/// itself read-only, as bubblewrap and runc do.
+const PROC_READ_ONLY: &[&str] = &["sys", "sysrq-trigger", "irq", "bus", "fs", "acpi", "scsi"];
+
+/// Files of `/proc` that say more than a jail should hear: the names of the keys in the
+/// caller's keyrings and, to root, every timer on the machine with the process that set it.
+const PROC_HIDDEN: &[&str] = &["keys", "timer_list"];
+
 /// The two trees a mount table connects while the root is being built.
 struct Assembly {
     /// The host's tree, where sources are.
@@ -433,8 +444,19 @@ impl Assembly {
                 }
             }
             Mount::Proc => {
-                let to = self.jail.make_dir(Path::new("/proc")).stage("mountpoint", || "/proc".into())?;
-                mount_new("proc", nosuid_nodev | sys::MS_NOEXEC, None, &to).stage("proc", String::new)
+                let proc = Path::new("/proc");
+                let to = self.jail.make_dir(proc).stage("mountpoint", || "/proc".into())?;
+                mount_new("proc", nosuid_nodev | sys::MS_NOEXEC, None, &to).stage("proc", String::new)?;
+                for name in PROC_READ_ONLY {
+                    let path = proc.join(name);
+                    // Not every kernel has every one of them.
+                    let Ok(place) = self.jail.open(&path) else { continue };
+                    bind(&place, &place, true, sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV).stage("proc", || shown(&path))?;
+                }
+                for name in PROC_HIDDEN {
+                    self.apply(&Mount::Mask { target: proc.join(name) }, index)?;
+                }
+                Ok(())
             }
             Mount::Sys => {
                 let to = self.jail.make_dir(Path::new("/sys")).stage("mountpoint", || "/sys".into())?;

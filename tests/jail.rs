@@ -89,11 +89,15 @@ fn selftest_tries_what_a_jail_refuses_and_leaves_nothing_behind() {
         "  ok  a file next to the root directory",
         "  ok  the home directory",
         "  ok  the network",
+        "  ok  the kernel's settings in /proc",
         "  ok  the root directory",
         "  ok  capabilities",
+        "  ok  the open files of the jail's init",
         "  ok  the filter",
         "  ok  changing the mount table",
+        "  ok  the kernel's log",
         "  ok  a user namespace inside the jail",
+        "  ok  a process it left running",
     ] {
         assert!(said.contains(&format!("\n{line} ")), "{line:?} is missing:\n{said}");
     }
@@ -109,6 +113,23 @@ fn selftest_tries_what_a_jail_refuses_and_leaves_nothing_behind() {
     assert_eq!(fs::read_dir(sandbox.store.join("ws")).unwrap().count(), 0);
     assert!(!sandbox.store.join("selftest").exists());
     assert_eq!(fs::read_dir(&sandbox.root).unwrap().count(), 0);
+}
+
+#[test]
+fn the_parts_of_proc_that_speak_for_the_machine_are_covered() {
+    let sandbox = Sandbox::new("proc");
+    // Only root gets past the modes of these files, and this test does not run as root. So
+    // it reads the mount table for what would stop root. `pirca selftest` run as root, which
+    // the CI does, opens the files themselves.
+    let mounts = sandbox.ok(&["exec", "--root", ".", "cat /proc/self/mountinfo"]);
+    for covered in ["/proc/sys", "/proc/sysrq-trigger", "/proc/irq", "/proc/bus", "/proc/fs"] {
+        let options = mounts.lines().map(|line| line.split(' ').collect::<Vec<_>>()).find(|fields| fields.get(4) == Some(&covered)).map(|fields| fields[5].to_string());
+        assert!(options.as_deref().is_some_and(|options| options.split(',').any(|option| option == "ro")), "{covered} is not mounted read-only:\n{mounts}");
+    }
+    // The names of the keys in the caller's keyrings are not for a command to read.
+    assert_eq!(sandbox.ok(&["exec", "wc -c < /proc/keys; cat /proc/timer_list | wc -c"]).lines().take(2).collect::<Vec<_>>(), ["0", "0"]);
+    // What a process says about itself can still be written.
+    sandbox.ok(&["exec", "echo 300 > /proc/self/oom_score_adj && test \"$(cat /proc/self/oom_score_adj)\" = 300"]);
 }
 
 #[test]

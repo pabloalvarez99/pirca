@@ -126,6 +126,9 @@ pub const REFUSED: &[Group] = &[
             deny("clock_adjtime", 305, 266, EPERM),
         ],
     },
+    // Where the machine does not restrict it, anyone may read the kernel's log, and it names
+    // processes and devices that are not in the jail.
+    Group { what: "the kernel's log", calls: &[deny("syslog", 103, 116, EPERM)] },
     // These answer as if they did not exist. clone3 takes its flags through a pointer, which
     // a filter cannot read. Answering "no such call" makes libc fall back to clone, whose
     // flags are inspected below. io_uring performs I/O that never passes through this filter.
