@@ -44,7 +44,8 @@ pub enum Mount {
     Bind { source: PathBuf, target: PathBuf, writable: bool },
     /// A writable view of `base` whose changes land in `scratch/upper` and never in `base`.
     /// `lower_names` are directories inside `lower_dir`, newest first, each holding what an
-    /// earlier step changed. `scratch` must contain two empty directories, `upper` and `work`.
+    /// earlier step changed. `scratch` must contain two directories: `upper`, which may hold
+    /// what an earlier mount of the same view wrote, and `work`, which must be empty.
     Overlay { target: PathBuf, base: PathBuf, lower_dir: PathBuf, lower_names: Vec<String>, scratch: PathBuf },
     /// An empty in-memory filesystem.
     Tmpfs { target: PathBuf, size_mb: u32, mode: u32 },
@@ -63,6 +64,16 @@ pub enum Mount {
     Dev { shm_mb: u32 },
 }
 
+impl Mount {
+    /// Where in the jail this mount goes, for the kinds that are placed by path.
+    pub fn target(&self) -> Option<&std::path::Path> {
+        match self {
+            Mount::Bind { target, .. } | Mount::Overlay { target, .. } | Mount::Tmpfs { target, .. } | Mount::Dir { target } | Mount::Symlink { target, .. } | Mount::Mask { target } => Some(target),
+            Mount::Proc | Mount::Sys | Mount::Dev { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
     /// A new network namespace with loopback only. Nothing outside the jail is reachable.
@@ -75,7 +86,6 @@ pub enum Network {
 pub struct Limits {
     /// The most processes and threads that may exist inside the jail at once.
     pub processes: u64,
-    pub open_files: u64,
 }
 
 /// The command to run and how it is connected to the outside.
@@ -374,8 +384,18 @@ fn setup_failure(line: &str) -> Error {
     let detail = parts.next().unwrap_or("");
     let cause = if errno == 0 { String::new() } else { format!(": {}", std::io::Error::from_raw_os_error(errno)) };
     if stage == "exec" {
-        let kind = if errno == sys::ENOENT { "command not found" } else { "cannot run the command" };
-        return Error::new(Kind::Jail, format!("{kind}: {detail}{cause}"));
+        return if errno == sys::ENOENT {
+            Error::new(Kind::CommandNotFound, format!("command not found: {detail}"))
+        } else {
+            Error::new(Kind::CommandNotRunnable, format!("cannot run {detail}{cause}"))
+        };
     }
-    Error::new(Kind::Jail, format!("could not build the jail ({stage}): {detail}{cause}\nThe command did not run."))
+    let hint = if errno == sys::ENOSYS {
+        "\nThe kernel lacks a system call pirca needs. It needs Linux 5.12 or later."
+    } else if stage == "mountpoint" {
+        "\nSomething that is not a directory is in the way. An earlier command may have left it in the jail's home or /tmp."
+    } else {
+        ""
+    };
+    Error::new(Kind::Jail, format!("could not build the jail ({stage}): {detail}{cause}{hint}\nThe command did not run."))
 }

@@ -22,6 +22,10 @@ pub enum Kind {
     Unsupported,
     /// The jail could not be built, so the command never ran.
     Jail,
+    /// The jail was built and the program to run does not exist in it.
+    CommandNotFound,
+    /// The jail was built and the program exists but cannot be executed.
+    CommandNotRunnable,
     /// The journal or a layer is not what pirca wrote.
     Corrupt,
     /// The operating system refused a file operation.
@@ -42,11 +46,14 @@ impl Error {
     }
 
     /// The exit status pirca itself uses for this error. Usage errors use 2, as most tools do.
-    /// Everything else uses 125, the status `env` and `timeout` reserve for their own failures,
-    /// so it cannot be mistaken for the status of the command that pirca ran.
+    /// A command that could not be started uses 127 or 126, as shells do. Everything else uses
+    /// 125, the status `env` and `timeout` reserve for their own failures, so it cannot be
+    /// mistaken for the status of the command that pirca ran.
     pub fn exit_code(&self) -> i32 {
         match self.kind {
             Kind::Usage => 2,
+            Kind::CommandNotFound => 127,
+            Kind::CommandNotRunnable => 126,
             _ => 125,
         }
     }

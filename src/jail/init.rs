@@ -15,7 +15,6 @@ use crate::sys;
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 
 /// Who the caller is on the host. Read before the fork, because inside a new user namespace
@@ -99,9 +98,8 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
     }
 
     sys::set_no_new_privs().stage("limits", || "no_new_privs".into())?;
-    sys::set_resource_limit(sys::Resource::Processes, spec.limits.processes).stage("limits", || "processes".into())?;
-    sys::set_resource_limit(sys::Resource::OpenFiles, spec.limits.open_files).stage("limits", || "open files".into())?;
-    sys::set_resource_limit(sys::Resource::CoreFileBytes, 0).stage("limits", || "core files".into())?;
+    sys::lower_resource_limit(sys::Resource::Processes, spec.limits.processes).stage("limits", || "processes".into())?;
+    sys::lower_resource_limit(sys::Resource::CoreFileBytes, 0).stage("limits", || "core files".into())?;
     // The command has the same uid as init. This keeps it from attaching to init or reading
     // its memory.
     sys::set_dumpable(false).stage("limits", || "dumpable".into())?;
@@ -169,15 +167,97 @@ fn wait_for(command: sys::Pid, signals: &OwnedFd) -> Step<sys::WaitStatus> {
 const OLD: &str = "/oldroot";
 /// Where the new root is assembled.
 const NEW: &str = "/newroot";
+/// Where a new filesystem is mounted before it moves to its place in the new root.
+const STAGE: &str = "/stage";
 /// Private mount points for the pieces of overlays. They never appear inside the jail.
 const PARTS: &str = "/parts";
 
-fn on_host(path: &Path) -> PathBuf {
-    Path::new(OLD).join(path.strip_prefix("/").unwrap_or(path))
+/// A directory that paths are resolved inside.
+///
+/// Commands write to parts of the new root, and what one command wrote is there when the jail
+/// for the next one is built. A symbolic link left where a mount point is expected must not
+/// send the mount, or the directories made for it, anywhere else. Every lookup here is done by
+/// the kernel with the scope as its root, and the result is a descriptor, so the place that
+/// was checked is the place that is used.
+struct Scope(OwnedFd);
+
+impl Scope {
+    fn at(path: &str) -> io::Result<Scope> {
+        sys::open_location(Path::new(path)).map(Scope)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<OwnedFd> {
+        sys::open_inside(self.0.as_fd(), path)
+    }
+
+    /// Returns the location of `path`, creating it and its missing parents as directories.
+    fn make_dir(&self, path: &Path) -> io::Result<OwnedFd> {
+        self.make(path, true)
+    }
+
+    /// Returns the location of `path`. If nothing is there, creates a directory or an empty
+    /// file, which is what a mount of that kind needs to land on.
+    fn make(&self, path: &Path, dir: bool) -> io::Result<OwnedFd> {
+        match self.open(path) {
+            Err(error) if error.raw_os_error() == Some(sys::ENOENT) => {}
+            found => return found,
+        }
+        let mut at = self.open(Path::new("/"))?;
+        let mut walked = PathBuf::new();
+        let mut parts = path.components().filter(|part| matches!(part, Component::Normal(_))).peekable();
+        while let Some(part) = parts.next() {
+            walked.push(part);
+            let next = match self.open(&walked) {
+                Err(error) if error.raw_os_error() == Some(sys::ENOENT) => {
+                    // A name that exists and still cannot be opened is a link to nowhere. The
+                    // creation fails on it, and so does the jail, which is the safe outcome.
+                    if dir || parts.peek().is_some() {
+                        sys::make_dir_at(at.as_fd(), part.as_os_str(), 0o755)?;
+                    } else {
+                        sys::make_file_at(at.as_fd(), part.as_os_str())?;
+                    }
+                    self.open(&walked)?
+                }
+                other => other?,
+            };
+            at = next;
+        }
+        Ok(at)
+    }
+
+    /// Creates a symbolic link. A link that is already there is left as it is.
+    fn make_symlink(&self, path: &Path, points_to: &Path) -> io::Result<()> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a link needs a name"));
+        };
+        let parent = self.make_dir(parent)?;
+        match sys::make_symlink_at(points_to, parent.as_fd(), name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    }
 }
 
-fn in_jail(path: &Path) -> PathBuf {
-    Path::new(NEW).join(path.strip_prefix("/").unwrap_or(path))
+fn is_dir(location: &OwnedFd) -> io::Result<bool> {
+    Ok(fs::File::from(location.try_clone()?).metadata()?.is_dir())
+}
+
+/// Attaches a copy of the mount at `source` to `target`, with extra mount attributes.
+fn bind(source: &OwnedFd, target: &OwnedFd, recursive: bool, attrs: u64) -> io::Result<()> {
+    let copy = sys::clone_mount(source.as_fd(), recursive)?;
+    if attrs != 0 {
+        sys::add_mount_attrs(copy.as_fd(), attrs, recursive)?;
+    }
+    sys::attach_mount(copy.as_fd(), target.as_fd())
+}
+
+/// Mounts a new filesystem and attaches it to `target`. It is mounted on a private directory
+/// first and then moved, because `mount` takes its target as a path and `target` is a place
+/// that was already resolved.
+fn mount_new(fstype: &str, flags: u64, data: Option<&str>, target: &OwnedFd) -> io::Result<()> {
+    let stage = Path::new(STAGE);
+    sys::mount_fs(Some(Path::new(fstype)), stage, Some(fstype), flags, data)?;
+    sys::attach_mount(sys::open_location(stage)?.as_fd(), target.as_fd())
 }
 
 /// Builds the view from `spec` on an empty tmpfs and makes it the root of this mount namespace.
@@ -195,7 +275,7 @@ fn build_root(spec: &Spec) -> Step<()> {
         .find(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
         .ok_or(Failure { stage: "root", errno: 0, detail: "no directory to assemble the root in".into() })?;
     sys::mount_fs(Some(Path::new("tmpfs")), scratch, Some("tmpfs"), sys::MS_NOSUID | sys::MS_NODEV, Some("mode=0755,size=16m")).stage("root", || "scratch tmpfs".into())?;
-    for name in ["newroot", "oldroot", "parts"] {
+    for name in ["newroot", "oldroot", "stage", "parts"] {
         fs::create_dir(scratch.join(name)).stage("root", || name.into())?;
     }
     let new_root = scratch.join("newroot");
@@ -203,12 +283,16 @@ fn build_root(spec: &Spec) -> Step<()> {
     sys::pivot_root(scratch, &scratch.join("oldroot")).stage("root", || "pivot into the scratch tmpfs".into())?;
     std::env::set_current_dir("/").stage("root", || "chdir".into())?;
 
-    for (index, mount) in spec.mounts.iter().enumerate() {
-        apply(mount, index, spec.network)?;
+    {
+        let assembly = Assembly { host: Scope::at(OLD).stage("root", || OLD.into())?, jail: Scope::at(NEW).stage("root", || NEW.into())?, network: spec.network };
+        for (index, mount) in spec.mounts.iter().enumerate() {
+            assembly.apply(mount, index)?;
+        }
+        // The skeleton of the root is not a place to write. Only what was mounted writable is.
+        sys::add_mount_attrs(assembly.jail.0.as_fd(), sys::MOUNT_ATTR_RDONLY, false).stage("root", || "seal the skeleton".into())?;
+        // The descriptors that name the host tree close here, before it is detached.
     }
 
-    // The skeleton of the root is not a place to write. Only what was mounted writable is.
-    sys::add_mount_attrs(Path::new(NEW), sys::MOUNT_ATTR_RDONLY, false).stage("root", || "seal the skeleton".into())?;
     sys::unmount_detach(Path::new(OLD)).stage("root", || "detach the host tree".into())?;
     std::env::set_current_dir(NEW).stage("root", || "enter the new root".into())?;
     // Pivoting a directory onto itself stacks the old root on top of the new one, and detaching
@@ -219,8 +303,8 @@ fn build_root(spec: &Spec) -> Step<()> {
     Ok(())
 }
 
-/// A path from the spec is used to build paths under `/oldroot` and `/newroot`. One `..` would
-/// let it point anywhere, so every path is checked before it is used.
+/// A path from the spec names a place in the host tree or in the new root. It has to be
+/// absolute and free of `.` and `..`, so that it means the same place wherever it is read.
 fn checked(path: &Path) -> Step<&Path> {
     let normal = path.is_absolute() && path.components().all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
     if normal {
@@ -230,132 +314,116 @@ fn checked(path: &Path) -> Step<&Path> {
     }
 }
 
-fn make_dirs(path: &Path) -> Step<()> {
-    fs::create_dir_all(path).stage("mountpoint", || path.display().to_string())
+/// The two trees a mount table connects while the root is being built.
+struct Assembly {
+    /// The host's tree, where sources are.
+    host: Scope,
+    /// The new root, where targets are.
+    jail: Scope,
+    network: Network,
 }
 
-/// Creates what a bind mount needs to land on: a directory for a directory, a file for anything else.
-fn make_target_like(source: &Path, target: &Path) -> Step<()> {
-    let is_dir = fs::metadata(source).stage("bind", || format!("{} does not exist", source.display()))?.is_dir();
-    if is_dir {
-        return make_dirs(target);
+impl Assembly {
+    fn apply(&self, mount: &Mount, index: usize) -> Step<()> {
+        let nosuid_nodev = sys::MS_NOSUID | sys::MS_NODEV;
+        let shown = |path: &Path| path.display().to_string();
+        match mount {
+            Mount::Dir { target } => self.jail.make_dir(checked(target)?).map(drop).stage("mountpoint", || shown(target)),
+            Mount::Symlink { target, points_to } => self.jail.make_symlink(checked(target)?, points_to).stage("symlink", || shown(target)),
+            Mount::Bind { source, target, writable } => {
+                let from = self.host.open(checked(source)?).stage("bind", || format!("{} does not exist", source.display()))?;
+                let dir = is_dir(&from).stage("bind", || shown(source))?;
+                let to = self.jail.make(checked(target)?, dir).stage("mountpoint", || shown(target))?;
+                let attrs = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | if *writable { 0 } else { sys::MOUNT_ATTR_RDONLY };
+                bind(&from, &to, true, attrs).stage("bind", || shown(source))
+            }
+            Mount::Tmpfs { target, size_mb, mode } => {
+                let to = self.jail.make_dir(checked(target)?).stage("mountpoint", || shown(target))?;
+                mount_new("tmpfs", nosuid_nodev, Some(&format!("mode={mode:o},size={size_mb}m")), &to).stage("tmpfs", || shown(target))
+            }
+            Mount::Overlay { target, base, lower_dir, lower_names, scratch } => {
+                // The kernel parses the overlay's options as text, where `,` and `:` separate
+                // items, and the whole string is limited to one page. So every piece is first
+                // bound to a short private path made of safe characters, and the layers are
+                // named relative to the directory that holds them.
+                let parts = Path::new(PARTS).join(index.to_string());
+                for (name, source) in [("base", base), ("layers", lower_dir), ("rw", scratch), ("merged", scratch)] {
+                    let part = parts.join(name);
+                    fs::create_dir_all(&part).stage("overlay", || shown(&part))?;
+                    if name != "merged" {
+                        let from = self.host.open(checked(source)?).stage("overlay", || format!("{} does not exist", source.display()))?;
+                        let to = sys::open_location(&part).stage("overlay", || shown(&part))?;
+                        bind(&from, &to, false, 0).stage("overlay", || shown(source))?;
+                    }
+                }
+                if let Some(bad) = lower_names.iter().find(|name| name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
+                    return refuse("overlay", format!("layer name {bad:?} is not alphanumeric"));
+                }
+                let mut lower = lower_names.join(":");
+                if !lower.is_empty() {
+                    lower.push(':');
+                }
+                // `volatile` stops the kernel from flushing the whole upper filesystem to disk
+                // every time one of these mounts goes away. What a step wrote is not durable
+                // until pirca says so, which is the point of a transaction.
+                let data = format!("lowerdir={lower}{0}/base,upperdir={0}/rw/upper,workdir={0}/rw/work,userxattr,index=off,volatile", parts.display());
+                if data.len() >= 4096 {
+                    return refuse("overlay", format!("{} layers do not fit in one mount", lower_names.len()));
+                }
+                let to = self.jail.make_dir(checked(target)?).stage("mountpoint", || shown(target))?;
+                let merged = parts.join("merged");
+                std::env::set_current_dir(parts.join("layers")).stage("overlay", || "enter the layers".into())?;
+                let mounted = sys::mount_fs(Some(Path::new("overlay")), &merged, Some("overlay"), nosuid_nodev, Some(&data)).stage("overlay", || shown(target));
+                std::env::set_current_dir("/").stage("overlay", || "chdir".into())?;
+                mounted?;
+                sys::open_location(&merged).and_then(|merged| sys::attach_mount(merged.as_fd(), to.as_fd())).stage("overlay", || format!("{} (placing)", target.display()))
+            }
+            Mount::Mask { target } => {
+                let to = match self.jail.open(checked(target)?) {
+                    Ok(to) => to,
+                    // Nothing to hide.
+                    Err(_) => return Ok(()),
+                };
+                if is_dir(&to).stage("mask", || shown(target))? {
+                    mount_new("tmpfs", nosuid_nodev | sys::MS_RDONLY, Some("mode=0000,size=4k"), &to).stage("mask", || shown(target))
+                } else {
+                    let null = self.host.open(Path::new("/dev/null")).stage("mask", || "/dev/null".into())?;
+                    bind(&null, &to, false, 0).stage("mask", || shown(target))
+                }
+            }
+            Mount::Proc => {
+                let to = self.jail.make_dir(Path::new("/proc")).stage("mountpoint", || "/proc".into())?;
+                mount_new("proc", nosuid_nodev | sys::MS_NOEXEC, None, &to).stage("proc", String::new)
+            }
+            Mount::Sys => {
+                let to = self.jail.make_dir(Path::new("/sys")).stage("mountpoint", || "/sys".into())?;
+                match self.network {
+                    // A new sysfs shows the devices of the network namespace of whoever mounts
+                    // it, and only the owner of that namespace may mount one.
+                    Network::Isolated => mount_new("sysfs", nosuid_nodev | sys::MS_NOEXEC | sys::MS_RDONLY, None, &to).stage("sys", String::new),
+                    Network::Host => {
+                        let from = self.host.open(Path::new("/sys")).stage("sys", String::new)?;
+                        bind(&from, &to, true, sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV).stage("sys", String::new)
+                    }
+                }
+            }
+            Mount::Dev { shm_mb } => self.build_dev(*shm_mb).stage("dev", String::new),
+        }
     }
-    if let Some(parent) = target.parent() {
-        make_dirs(parent)?;
-    }
-    if fs::symlink_metadata(target).is_err() {
-        fs::File::create(target).stage("mountpoint", || target.display().to_string())?;
-    }
-    Ok(())
-}
 
-fn apply(mount: &Mount, index: usize, network: Network) -> Step<()> {
-    let nosuid_nodev = sys::MS_NOSUID | sys::MS_NODEV;
-    match mount {
-        Mount::Dir { target } => make_dirs(&in_jail(checked(target)?)),
-        Mount::Symlink { target, points_to } => {
-            let link = in_jail(checked(target)?);
-            if let Some(parent) = link.parent() {
-                make_dirs(parent)?;
-            }
-            symlink(points_to, &link).stage("symlink", || target.display().to_string())
+    fn build_dev(&self, shm_mb: u32) -> io::Result<()> {
+        let to = self.jail.make_dir(Path::new("/dev"))?;
+        mount_new("tmpfs", sys::MS_NOSUID, Some("mode=0755,size=4m"), &to)?;
+        let dev = Path::new("/dev");
+        // Device nodes cannot be created without privilege, so the host's own are bound in.
+        for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+            let device = dev.join(name);
+            bind(&self.host.open(&device)?, &self.jail.make(&device, false)?, false, 0)?;
         }
-        Mount::Bind { source, target, writable } => {
-            let from = on_host(checked(source)?);
-            let to = in_jail(checked(target)?);
-            make_target_like(&from, &to)?;
-            sys::mount_fs(Some(&from), &to, None, sys::MS_BIND | sys::MS_REC, None).stage("bind", || source.display().to_string())?;
-            let attrs = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | if *writable { 0 } else { sys::MOUNT_ATTR_RDONLY };
-            sys::add_mount_attrs(&to, attrs, true).stage("bind", || format!("{} (attributes)", source.display()))
+        for (name, points_to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2"), ("ptmx", "pts/ptmx")] {
+            self.jail.make_symlink(&dev.join(name), Path::new(points_to))?;
         }
-        Mount::Tmpfs { target, size_mb, mode } => {
-            let to = in_jail(checked(target)?);
-            make_dirs(&to)?;
-            let data = format!("mode={mode:o},size={size_mb}m");
-            sys::mount_fs(Some(Path::new("tmpfs")), &to, Some("tmpfs"), nosuid_nodev, Some(&data)).stage("tmpfs", || target.display().to_string())
-        }
-        Mount::Overlay { target, base, lower_dir, lower_names, scratch } => {
-            // The kernel parses the overlay's options as text, where `,` and `:` separate
-            // items, and the whole string is limited to one page. So every piece is first bound
-            // to a short private path made of safe characters, and the layers are named
-            // relative to the directory that holds them.
-            let parts = Path::new(PARTS).join(index.to_string());
-            for (name, source) in [("base", base), ("layers", lower_dir), ("rw", scratch)] {
-                let to = parts.join(name);
-                make_dirs(&to)?;
-                sys::mount_fs(Some(&on_host(checked(source)?)), &to, None, sys::MS_BIND, None).stage("overlay", || source.display().to_string())?;
-            }
-            if let Some(bad) = lower_names.iter().find(|name| name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
-                return refuse("overlay", format!("layer name {bad:?} is not alphanumeric"));
-            }
-            let mut lower = lower_names.join(":");
-            if !lower.is_empty() {
-                lower.push(':');
-            }
-            let data = format!("lowerdir={lower}{0}/base,upperdir={0}/rw/upper,workdir={0}/rw/work,userxattr,index=off", parts.display());
-            if data.len() >= 4096 {
-                return refuse("overlay", format!("{} layers do not fit in one mount", lower_names.len()));
-            }
-            let to = in_jail(checked(target)?);
-            make_dirs(&to)?;
-            std::env::set_current_dir(parts.join("layers")).stage("overlay", || "enter the layers".into())?;
-            let mounted = sys::mount_fs(Some(Path::new("overlay")), &to, Some("overlay"), nosuid_nodev, Some(&data)).stage("overlay", || target.display().to_string());
-            std::env::set_current_dir("/").stage("overlay", || "chdir".into())?;
-            mounted
-        }
-        Mount::Mask { target } => {
-            let to = in_jail(checked(target)?);
-            match fs::symlink_metadata(&to) {
-                Ok(meta) if meta.is_dir() => {
-                    sys::mount_fs(Some(Path::new("tmpfs")), &to, Some("tmpfs"), nosuid_nodev | sys::MS_RDONLY, Some("mode=0000,size=4k")).stage("mask", || target.display().to_string())
-                }
-                Ok(meta) if meta.is_file() => {
-                    sys::mount_fs(Some(&on_host(Path::new("/dev/null"))), &to, None, sys::MS_BIND, None).stage("mask", || target.display().to_string())
-                }
-                _ => Ok(()),
-            }
-        }
-        Mount::Proc => {
-            let to = in_jail(Path::new("/proc"));
-            make_dirs(&to)?;
-            sys::mount_fs(Some(Path::new("proc")), &to, Some("proc"), nosuid_nodev | sys::MS_NOEXEC, None).stage("proc", String::new)
-        }
-        Mount::Sys => {
-            let to = in_jail(Path::new("/sys"));
-            make_dirs(&to)?;
-            match network {
-                // A new sysfs shows the devices of the network namespace of whoever mounts it,
-                // and only the owner of that namespace may mount one.
-                Network::Isolated => {
-                    sys::mount_fs(Some(Path::new("sysfs")), &to, Some("sysfs"), nosuid_nodev | sys::MS_NOEXEC | sys::MS_RDONLY, None).stage("sys", String::new)
-                }
-                Network::Host => {
-                    sys::mount_fs(Some(&on_host(Path::new("/sys"))), &to, None, sys::MS_BIND | sys::MS_REC, None).stage("sys", String::new)?;
-                    sys::add_mount_attrs(&to, sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV, true).stage("sys", || "attributes".into())
-                }
-            }
-        }
-        Mount::Dev { shm_mb } => build_dev(*shm_mb),
+        mount_new("tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(&format!("mode=1777,size={shm_mb}m")), &self.jail.make_dir(&dev.join("shm"))?)?;
+        mount_new("devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some("newinstance,ptmxmode=0666,mode=0620"), &self.jail.make_dir(&dev.join("pts"))?)
     }
-}
-
-fn build_dev(shm_mb: u32) -> Step<()> {
-    let dev = in_jail(Path::new("/dev"));
-    make_dirs(&dev)?;
-    sys::mount_fs(Some(Path::new("tmpfs")), &dev, Some("tmpfs"), sys::MS_NOSUID, Some("mode=0755,size=4m")).stage("dev", || "tmpfs".into())?;
-    // Device nodes cannot be created without privilege, so the host's own are bound in.
-    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
-        let to = dev.join(name);
-        fs::File::create(&to).stage("dev", || name.into())?;
-        sys::mount_fs(Some(&on_host(&Path::new("/dev").join(name))), &to, None, sys::MS_BIND, None).stage("dev", || name.into())?;
-    }
-    for (name, points_to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2"), ("ptmx", "pts/ptmx")] {
-        symlink(points_to, dev.join(name)).stage("dev", || name.into())?;
-    }
-    let shm = dev.join("shm");
-    make_dirs(&shm)?;
-    sys::mount_fs(Some(Path::new("tmpfs")), &shm, Some("tmpfs"), sys::MS_NOSUID | sys::MS_NODEV, Some(&format!("mode=1777,size={shm_mb}m"))).stage("dev", || "shm".into())?;
-    let pts = dev.join("pts");
-    make_dirs(&pts)?;
-    sys::mount_fs(Some(Path::new("devpts")), &pts, Some("devpts"), sys::MS_NOSUID | sys::MS_NOEXEC, Some("newinstance,ptmxmode=0666,mode=0620")).stage("dev", || "pts".into())
 }

@@ -1,0 +1,546 @@
+//! The journal: the one file that says what happened in a workspace.
+//!
+//! Every line is one record. A record carries the hash of the record before it, so the file is a
+//! chain: change, drop or reorder a line and every later hash stops matching.
+//!
+//! ```text
+//! {"seq":0,"at":1765200000000,"prev":"00…00","event":{"type":"opened",…},"hash":"9f…"}
+//! {"seq":1,"at":1765200004120,"prev":"9f…","event":{"type":"stepped",…},"hash":"c1…"}
+//! ```
+//!
+//! The hash covers the line as written, up to the hash field. Nothing is re-serialized to check
+//! it, so there is no second encoder that could disagree with the first.
+//!
+//! This module is the only place that knows the JSON form of an event.
+
+use crate::error::{Error, Kind, Result};
+use crate::hash::Digest;
+use crate::jail::{Exit, Network, Usage};
+use crate::json::Json;
+use crate::policy::Policy;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+/// A state is named by the hash of the record that created it.
+pub type StateId = Digest;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The workspace was created. This record's hash names the state "the directory as it is".
+    Opened(Opened),
+    /// A command ran on a head and produced a new state.
+    Stepped(Step),
+    /// A head was pointed at another existing state.
+    Moved { head: String, to: StateId },
+    /// A new head was created at an existing state.
+    Forked { head: String, at: StateId },
+    Dropped { head: String },
+    /// `commit` is about to write to the real directory. If no `Committed` follows, it was
+    /// interrupted and can be run again.
+    Committing { head: String },
+    Committed { state: StateId },
+    Discarded,
+}
+
+impl Event {
+    /// Whether the record has to be on disk before pirca goes on.
+    ///
+    /// The records around a commit do, because they say whether the real directory was
+    /// touched. A step does not. Its layer is not flushed either, so flushing the record
+    /// would buy nothing: after a crash the journal may be missing its latest steps, and it
+    /// is still a valid journal.
+    fn must_survive_a_crash(&self) -> bool {
+        matches!(self, Event::Opened(_) | Event::Committing { .. } | Event::Committed { .. } | Event::Discarded)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub root: String,
+    pub policy: Policy,
+    /// The environment every command starts from.
+    pub env: Vec<(String, String)>,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub head: String,
+    pub parent: StateId,
+    pub program: Program,
+    pub cwd: String,
+    /// When the command started, in milliseconds since the epoch. `commit` treats a real file
+    /// that changed after this as changed behind the step's back.
+    pub started_ms: u64,
+    pub exit: Exit,
+    pub usage: Usage,
+    /// What the command changed. `None` when it changed nothing.
+    pub layer: Option<LayerRef>,
+    /// The directory and environment the shell line ended with, when they differ from before.
+    pub shell: Option<ShellState>,
+    pub output: Option<Output>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Program {
+    /// A line for the shell, as typed.
+    Shell(String),
+    /// A program and its arguments, run directly.
+    Argv(Vec<String>),
+}
+
+impl Program {
+    /// The command on one line, for logs and prompts.
+    pub fn display(&self) -> String {
+        match self {
+            Program::Shell(line) => line.clone(),
+            Program::Argv(argv) => argv.join(" "),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerRef {
+    /// The directory name under the workspace's `layers`.
+    pub id: String,
+    /// The hash of the layer's contents. Two layers with the same digest hold the same changes.
+    pub digest: Digest,
+    /// How many paths the layer says something about.
+    pub entries: u64,
+    /// How many of those are deletions.
+    pub deleted: u64,
+    /// The bytes of file content the layer holds.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellState {
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+}
+
+/// Where the captured output of a step is kept, under the workspace's `out` directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub id: String,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub prev: Digest,
+    pub event: Event,
+    pub hash: Digest,
+}
+
+/// The `prev` of the first record.
+pub const NO_PREVIOUS: Digest = Digest([0; 32]);
+
+// ───────────────────────────── encoding ─────────────────────────────
+
+fn pairs_to_json(pairs: &[(String, String)]) -> Json {
+    Json::Array(pairs.iter().map(|(name, value)| Json::Array(vec![name.as_str().into(), value.as_str().into()])).collect())
+}
+
+fn strings_to_json(items: &[String]) -> Json {
+    Json::Array(items.iter().map(|item| item.as_str().into()).collect())
+}
+
+fn exit_to_json(exit: Exit) -> Json {
+    match exit {
+        Exit::Code(code) => Json::object([("code", code.into())]),
+        Exit::Signal(signal) => Json::object([("signal", signal.into())]),
+        Exit::TimedOut => Json::object([("timed_out", true.into())]),
+        Exit::Interrupted(signal) => Json::object([("interrupted", signal.into())]),
+    }
+}
+
+fn event_to_json(event: &Event) -> Json {
+    match event {
+        Event::Opened(opened) => Json::object([
+            ("type", "opened".into()),
+            ("root", opened.root.as_str().into()),
+            ("version", opened.version.as_str().into()),
+            (
+                "policy",
+                Json::object([
+                    ("network", match opened.policy.network {
+                        Network::Isolated => "none".into(),
+                        Network::Host => "host".into(),
+                    }),
+                    ("home", opened.policy.home.as_str().into()),
+                    ("shadowed", strings_to_json(&opened.policy.shadowed)),
+                    ("read_only", strings_to_json(&opened.policy.read_only)),
+                    ("shared", strings_to_json(&opened.policy.shared)),
+                    ("masked", strings_to_json(&opened.policy.masked)),
+                ]),
+            ),
+            ("env", pairs_to_json(&opened.env)),
+        ]),
+        Event::Stepped(step) => Json::object([
+            ("type", "stepped".into()),
+            ("head", step.head.as_str().into()),
+            ("parent", step.parent.to_string().into()),
+            ("program", match &step.program {
+                Program::Shell(line) => Json::object([("shell", line.as_str().into())]),
+                Program::Argv(argv) => Json::object([("argv", strings_to_json(argv))]),
+            }),
+            ("cwd", step.cwd.as_str().into()),
+            ("started", step.started_ms.into()),
+            ("exit", exit_to_json(step.exit)),
+            (
+                "usage",
+                Json::object([
+                    ("wall_ms", step.usage.wall_ms.into()),
+                    ("user_ms", step.usage.user_ms.into()),
+                    ("system_ms", step.usage.system_ms.into()),
+                    ("max_rss_kb", step.usage.max_rss_kb.into()),
+                ]),
+            ),
+            (
+                "layer",
+                step.layer.as_ref().map_or(Json::Null, |layer| {
+                    Json::object([
+                        ("id", layer.id.as_str().into()),
+                        ("digest", layer.digest.to_string().into()),
+                        ("entries", layer.entries.into()),
+                        ("deleted", layer.deleted.into()),
+                        ("bytes", layer.bytes.into()),
+                    ])
+                }),
+            ),
+            ("shell", step.shell.as_ref().map_or(Json::Null, |shell| Json::object([("cwd", shell.cwd.as_str().into()), ("env", pairs_to_json(&shell.env))]))),
+            (
+                "output",
+                step.output.as_ref().map_or(Json::Null, |output| {
+                    Json::object([("id", output.id.as_str().into()), ("stdout_bytes", output.stdout_bytes.into()), ("stderr_bytes", output.stderr_bytes.into())])
+                }),
+            ),
+        ]),
+        Event::Moved { head, to } => Json::object([("type", "moved".into()), ("head", head.as_str().into()), ("to", to.to_string().into())]),
+        Event::Forked { head, at } => Json::object([("type", "forked".into()), ("head", head.as_str().into()), ("at", at.to_string().into())]),
+        Event::Dropped { head } => Json::object([("type", "dropped".into()), ("head", head.as_str().into())]),
+        Event::Committing { head } => Json::object([("type", "committing".into()), ("head", head.as_str().into())]),
+        Event::Committed { state } => Json::object([("type", "committed".into()), ("state", state.to_string().into())]),
+        Event::Discarded => Json::object([("type", "discarded".into())]),
+    }
+}
+
+const HASH_FIELD: &str = ",\"hash\":\"";
+
+/// Writes one record as a line without the trailing newline, and returns its hash.
+pub fn encode(seq: u64, at_ms: u64, prev: Digest, event: &Event) -> (String, Digest) {
+    let body = Json::object([("seq", seq.into()), ("at", at_ms.into()), ("prev", prev.to_string().into()), ("event", event_to_json(event))]).to_string();
+    let hash = Digest::of(body.as_bytes());
+    let line = format!("{}{HASH_FIELD}{hash}\"}}", &body[..body.len() - 1]);
+    (line, hash)
+}
+
+// ───────────────────────────── decoding ─────────────────────────────
+
+type Decoded<T> = std::result::Result<T, String>;
+
+fn field<'a>(object: &'a Json, key: &str) -> Decoded<&'a Json> {
+    object.get(key).ok_or_else(|| format!("missing field {key:?}"))
+}
+
+fn text(object: &Json, key: &str) -> Decoded<String> {
+    field(object, key)?.as_str().map(str::to_string).ok_or_else(|| format!("field {key:?} is not a string"))
+}
+
+fn number(object: &Json, key: &str) -> Decoded<u64> {
+    field(object, key)?.as_u64().ok_or_else(|| format!("field {key:?} is not a non-negative integer"))
+}
+
+fn digest(object: &Json, key: &str) -> Decoded<Digest> {
+    Digest::from_hex(&text(object, key)?).ok_or_else(|| format!("field {key:?} is not a digest"))
+}
+
+fn strings(value: &Json) -> Decoded<Vec<String>> {
+    let items = value.as_array().ok_or("expected an array of strings")?;
+    items.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(|| "expected a string".to_string())).collect()
+}
+
+fn pairs(value: &Json) -> Decoded<Vec<(String, String)>> {
+    let items = value.as_array().ok_or("expected an array of pairs")?;
+    items
+        .iter()
+        .map(|item| match item.as_array() {
+            Some([name, value]) => Ok((name.as_str().ok_or("expected a name")?.to_string(), value.as_str().ok_or("expected a value")?.to_string())),
+            _ => Err("expected a pair".to_string()),
+        })
+        .collect()
+}
+
+fn signal_number(value: &Json) -> Decoded<i32> {
+    value.as_i64().map(|signal| signal as i32).ok_or_else(|| "expected a signal number".to_string())
+}
+
+fn exit_from_json(value: &Json) -> Decoded<Exit> {
+    if let Some(code) = value.get("code") {
+        return code.as_i64().map(|code| Exit::Code(code as i32)).ok_or_else(|| "exit code is not an integer".to_string());
+    }
+    if let Some(signal) = value.get("signal") {
+        return signal_number(signal).map(Exit::Signal);
+    }
+    if let Some(signal) = value.get("interrupted") {
+        return signal_number(signal).map(Exit::Interrupted);
+    }
+    if value.get("timed_out").is_some() {
+        return Ok(Exit::TimedOut);
+    }
+    Err("unknown exit".to_string())
+}
+
+fn optional<T>(value: &Json, read: impl FnOnce(&Json) -> Decoded<T>) -> Decoded<Option<T>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        read(value).map(Some)
+    }
+}
+
+fn event_from_json(value: &Json) -> Decoded<Event> {
+    Ok(match text(value, "type")?.as_str() {
+        "opened" => {
+            let policy = field(value, "policy")?;
+            let network = match text(policy, "network")?.as_str() {
+                "none" => Network::Isolated,
+                "host" => Network::Host,
+                other => return Err(format!("unknown network {other:?}")),
+            };
+            Event::Opened(Opened {
+                root: text(value, "root")?,
+                version: text(value, "version")?,
+                policy: Policy {
+                    network,
+                    home: text(policy, "home")?,
+                    shadowed: strings(field(policy, "shadowed")?)?,
+                    read_only: strings(field(policy, "read_only")?)?,
+                    shared: strings(field(policy, "shared")?)?,
+                    masked: strings(field(policy, "masked")?)?,
+                },
+                env: pairs(field(value, "env")?)?,
+            })
+        }
+        "stepped" => {
+            let program = field(value, "program")?;
+            let program = match (program.get("shell"), program.get("argv")) {
+                (Some(line), _) => Program::Shell(line.as_str().ok_or("shell line is not a string")?.to_string()),
+                (None, Some(argv)) => Program::Argv(strings(argv)?),
+                (None, None) => return Err("unknown program".to_string()),
+            };
+            let usage = field(value, "usage")?;
+            Event::Stepped(Step {
+                head: text(value, "head")?,
+                parent: digest(value, "parent")?,
+                program,
+                cwd: text(value, "cwd")?,
+                started_ms: number(value, "started")?,
+                exit: exit_from_json(field(value, "exit")?)?,
+                usage: Usage { wall_ms: number(usage, "wall_ms")?, user_ms: number(usage, "user_ms")?, system_ms: number(usage, "system_ms")?, max_rss_kb: number(usage, "max_rss_kb")? },
+                layer: optional(field(value, "layer")?, |layer| {
+                    Ok(LayerRef { id: text(layer, "id")?, digest: digest(layer, "digest")?, entries: number(layer, "entries")?, deleted: number(layer, "deleted")?, bytes: number(layer, "bytes")? })
+                })?,
+                shell: optional(field(value, "shell")?, |shell| Ok(ShellState { cwd: text(shell, "cwd")?, env: pairs(field(shell, "env")?)? }))?,
+                output: optional(field(value, "output")?, |output| Ok(Output { id: text(output, "id")?, stdout_bytes: number(output, "stdout_bytes")?, stderr_bytes: number(output, "stderr_bytes")? }))?,
+            })
+        }
+        "moved" => Event::Moved { head: text(value, "head")?, to: digest(value, "to")? },
+        "forked" => Event::Forked { head: text(value, "head")?, at: digest(value, "at")? },
+        "dropped" => Event::Dropped { head: text(value, "head")? },
+        "committing" => Event::Committing { head: text(value, "head")? },
+        "committed" => Event::Committed { state: digest(value, "state")? },
+        "discarded" => Event::Discarded,
+        other => return Err(format!("unknown event type {other:?}")),
+    })
+}
+
+/// Reads one line and checks that its hash matches its bytes.
+pub fn decode(line: &str) -> Decoded<Record> {
+    let cut = line.rfind(HASH_FIELD).ok_or("no hash field")?;
+    let claimed = line[cut + HASH_FIELD.len()..].strip_suffix("\"}").and_then(Digest::from_hex).ok_or("malformed hash field")?;
+    let body = format!("{}}}", &line[..cut]);
+    if Digest::of(body.as_bytes()) != claimed {
+        return Err("the line does not match its hash".to_string());
+    }
+    let value = Json::parse(&body)?;
+    Ok(Record { seq: number(&value, "seq")?, at_ms: number(&value, "at")?, prev: digest(&value, "prev")?, event: event_from_json(field(&value, "event")?)?, hash: claimed })
+}
+
+// ───────────────────────────── the file ─────────────────────────────
+
+/// The records of a journal, plus how many bytes of the file they cover. A crash can leave a
+/// partial last line; it is not counted and the next append overwrites it.
+pub struct Contents {
+    pub records: Vec<Record>,
+    pub valid_bytes: u64,
+}
+
+/// Parses a journal and checks the chain. Only a torn final line is forgiven.
+pub fn parse(text: &str) -> Result<Contents> {
+    let mut records: Vec<Record> = Vec::new();
+    let mut valid_bytes = 0u64;
+    let mut rest = text;
+    while let Some(end) = rest.find('\n') {
+        let line = &rest[..end];
+        let number = records.len() + 1;
+        let record = decode(line).map_err(|why| Error::new(Kind::Corrupt, format!("journal line {number}: {why}")))?;
+        let expected_prev = records.last().map_or(NO_PREVIOUS, |previous| previous.hash);
+        if record.seq != records.len() as u64 || record.prev != expected_prev {
+            return Err(Error::new(Kind::Corrupt, format!("journal line {number} does not follow the line before it")));
+        }
+        records.push(record);
+        valid_bytes += end as u64 + 1;
+        rest = &rest[end + 1..];
+    }
+    Ok(Contents { records, valid_bytes })
+}
+
+pub fn read(file: &mut File) -> Result<Contents> {
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_string(&mut text).map_err(|error| Error::new(Kind::Corrupt, format!("the journal is not text: {error}")))?;
+    parse(&text)
+}
+
+/// Appends events after `contents`, which must have just been read from `file` under the
+/// journal lock. Returns the new records.
+pub fn append(file: &mut File, contents: &Contents, at_ms: u64, events: &[Event]) -> Result<Vec<Record>> {
+    let mut seq = contents.records.len() as u64;
+    let mut prev = contents.records.last().map_or(NO_PREVIOUS, |record| record.hash);
+    let mut text = String::new();
+    let mut records = Vec::new();
+    for event in events {
+        let (line, hash) = encode(seq, at_ms, prev, event);
+        text.push_str(&line);
+        text.push('\n');
+        records.push(Record { seq, at_ms, prev, event: event.clone(), hash });
+        seq += 1;
+        prev = hash;
+    }
+    if file.metadata()?.len() != contents.valid_bytes {
+        file.set_len(contents.valid_bytes)?;
+    }
+    file.seek(SeekFrom::Start(contents.valid_bytes))?;
+    file.write_all(text.as_bytes())?;
+    if events.iter().any(Event::must_survive_a_crash) {
+        file.sync_data()?;
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> Policy {
+        Policy { network: Network::Isolated, home: "/home/u".into(), shadowed: vec!["/home/u/.cargo".into()], read_only: vec![], shared: vec!["/srv/x".into()], masked: vec![] }
+    }
+
+    fn opened() -> Event {
+        Event::Opened(Opened { root: "/home/u/app".into(), policy: policy(), env: vec![("PATH".into(), "/usr/bin".into())], version: "0.1.0".into() })
+    }
+
+    fn step(parent: StateId) -> Event {
+        Event::Stepped(Step {
+            head: "main".into(),
+            parent,
+            program: Program::Shell("echo \"hi\"\n\tthere, ¿qué tal?".into()),
+            cwd: "/home/u/app".into(),
+            started_ms: 1_700_000_000_000,
+            exit: Exit::Code(3),
+            usage: Usage { wall_ms: 1200, user_ms: 30, system_ms: 12, max_rss_kb: 4096 },
+            layer: Some(LayerRef { id: "k3f9x2ab".into(), digest: Digest::of(b"layer"), entries: 4, deleted: 1, bytes: 99 }),
+            shell: Some(ShellState { cwd: "/home/u/app/src".into(), env: vec![("A".into(), "b=c".into())] }),
+            output: Some(Output { id: "o1".into(), stdout_bytes: 10, stderr_bytes: 0 }),
+        })
+    }
+
+    fn journal(events: &[Event]) -> String {
+        let mut text = String::new();
+        let mut prev = NO_PREVIOUS;
+        for (seq, event) in events.iter().enumerate() {
+            let (line, hash) = encode(seq as u64, 1000 + seq as u64, prev, event);
+            text.push_str(&line);
+            text.push('\n');
+            prev = hash;
+        }
+        text
+    }
+
+    fn all_events() -> Vec<Event> {
+        let state = Digest::of(b"state");
+        vec![
+            opened(),
+            step(state),
+            Event::Stepped(Step { program: Program::Argv(vec!["make".into(), "test".into()]), exit: Exit::Signal(9), layer: None, shell: None, output: None, ..match step(state) {
+                Event::Stepped(step) => step,
+                _ => unreachable!(),
+            } }),
+            Event::Moved { head: "main".into(), to: state },
+            Event::Forked { head: "lane-1".into(), at: state },
+            Event::Dropped { head: "lane-1".into() },
+            Event::Committing { head: "main".into() },
+            Event::Committed { state },
+            Event::Discarded,
+        ]
+    }
+
+    #[test]
+    fn every_event_survives_a_round_trip() {
+        let events = all_events();
+        let contents = parse(&journal(&events)).unwrap();
+        let read: Vec<Event> = contents.records.into_iter().map(|record| record.event).collect();
+        assert_eq!(read, events);
+    }
+
+    #[test]
+    fn every_exit_survives_a_round_trip() {
+        for exit in [Exit::Code(0), Exit::Code(255), Exit::Signal(15), Exit::TimedOut, Exit::Interrupted(2)] {
+            assert_eq!(exit_from_json(&exit_to_json(exit)).unwrap(), exit);
+        }
+    }
+
+    #[test]
+    fn a_changed_byte_is_detected() {
+        let text = journal(&[opened(), step(Digest::of(b"s"))]);
+        let tampered = text.replacen("\"code\":3", "\"code\":0", 1);
+        assert_ne!(text, tampered);
+        let error = parse(&tampered).err().unwrap();
+        assert_eq!(error.kind, Kind::Corrupt);
+        assert!(error.message.contains("line 2"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_removed_or_reordered_line_is_detected() {
+        let text = journal(&all_events());
+        let lines: Vec<&str> = text.lines().collect();
+        let without_second = format!("{}\n{}\n", lines[0], lines[2]);
+        assert_eq!(parse(&without_second).err().unwrap().kind, Kind::Corrupt);
+        let swapped = format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]);
+        assert_eq!(parse(&swapped).err().unwrap().kind, Kind::Corrupt);
+    }
+
+    #[test]
+    fn a_torn_last_line_is_ignored_and_not_counted() {
+        let text = journal(&[opened(), step(Digest::of(b"s"))]);
+        let whole = parse(&text).unwrap();
+        let first_line_len = text.find('\n').unwrap() + 1;
+        let torn = &text[..text.len() - 20];
+        let contents = parse(torn).unwrap();
+        assert_eq!(contents.records.len(), 1);
+        assert_eq!(contents.valid_bytes as usize, first_line_len);
+        assert_eq!(whole.records.len(), 2);
+    }
+
+    #[test]
+    fn the_hash_of_a_record_names_its_bytes() {
+        let (line, hash) = encode(0, 5, NO_PREVIOUS, &opened());
+        assert_eq!(decode(&line).unwrap().hash, hash);
+        assert!(line.ends_with(&format!("\"hash\":\"{hash}\"}}")));
+    }
+}

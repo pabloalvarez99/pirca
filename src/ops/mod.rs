@@ -1,0 +1,130 @@
+//! The verbs. Each function here completes one operation on a workspace: it takes the locks it
+//! needs, reads the journal, does its work and appends what happened. Callers never sequence
+//! those parts themselves. The command line, the shell and the MCP server all call these.
+
+pub mod nav;
+pub mod step;
+
+use crate::error::{Context, Error, Kind, Result};
+use crate::policy;
+use crate::store::journal::{Event, Opened};
+use crate::store::tree::{Status, Tree};
+use crate::store::{HeadLock, Store, Workspace};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The directory a new workspace covers when none is named: the enclosing git repository, so
+/// that a command run in a subdirectory can still touch the whole project, or else `dir` itself.
+pub fn default_root(dir: &Path) -> PathBuf {
+    dir.ancestors().find(|ancestor| ancestor.join(".git").exists()).unwrap_or(dir).to_path_buf()
+}
+
+/// Opens a new workspace on `root` with the policy the request describes.
+pub fn open(store: &Store, root: &Path, request: &policy::Request) -> Result<Workspace> {
+    let root = root.canonicalize().context(|| format!("resolving {}", root.display()))?;
+    if !root.is_dir() {
+        return Err(Error::new(Kind::Usage, format!("{} is not a directory", root.display())));
+    }
+    for other in store.list()? {
+        if other.root.starts_with(&root) || root.starts_with(&other.root) {
+            return Err(Error::new(Kind::Refused, format!("a workspace is already open on {}, and workspaces cannot be nested. Commit or discard it first.", other.root.display())));
+        }
+    }
+    let (policy, env) = policy::resolve(&root, request)?;
+    let home = PathBuf::from(&policy.home);
+    let root_text = root.to_str().ok_or_else(|| Error::new(Kind::Refused, format!("{} is not valid UTF-8", root.display())))?.to_string();
+    let workspace = store.create(&root, Opened { root: root_text, policy, env, version: env!("CARGO_PKG_VERSION").to_string() })?;
+    if let Some(identity) = policy::git_identity(&home) {
+        fs::write(workspace.home_dir().join(".gitconfig"), identity).context(|| "writing the private git identity".into())?;
+    }
+    Ok(workspace)
+}
+
+/// The workspace covering `dir`, opened with default policy if there is none yet.
+///
+/// When one is already open, its policy stands. A request that asks for something else is
+/// refused instead of being silently ignored.
+pub fn find_or_open(store: &Store, dir: &Path, root: Option<&Path>, request: &policy::Request) -> Result<(Workspace, bool)> {
+    let dir = dir.canonicalize().context(|| format!("resolving {}", dir.display()))?;
+    let start = match root {
+        Some(root) => root.canonicalize().context(|| format!("resolving {}", root.display()))?,
+        None => dir.clone(),
+    };
+    if let Some(workspace) = store.find(&start)? {
+        if root.is_some() && workspace.root != start {
+            return Err(Error::new(Kind::Refused, format!("a workspace is already open on {}, and workspaces cannot be nested. Commit or discard it first.", workspace.root.display())));
+        }
+        if !request.is_default() {
+            return Err(Error::new(
+                Kind::Refused,
+                format!("a workspace is already open on {} and its policy was fixed when it opened. See it with `pirca policy`. Commit or discard it to open one with other settings.", workspace.root.display()),
+            ));
+        }
+        return Ok((workspace, false));
+    }
+    let root = root.map_or_else(|| default_root(&dir), Path::to_path_buf);
+    Ok((open(store, &root, request)?, true))
+}
+
+/// The open workspace covering `dir`, for verbs that only make sense when one exists.
+pub fn require(store: &Store, dir: &Path) -> Result<Workspace> {
+    let dir = dir.canonicalize().context(|| format!("resolving {}", dir.display()))?;
+    store.find(&dir)?.ok_or_else(|| Error::new(Kind::NoWorkspace, format!("no workspace is open on {} or any directory above it. `pirca run` or `pirca shell` opens one.", dir.display())))
+}
+
+/// Refuses to continue on a workspace whose commit was interrupted.
+pub fn require_open(tree: &Tree) -> Result<()> {
+    match &tree.status {
+        Status::Open => Ok(()),
+        Status::Committing(head) => Err(Error::new(Kind::Refused, format!("a commit of head {head:?} was interrupted. Run `pirca commit` again to finish it."))),
+        Status::Committed | Status::Discarded => Err(Error::new(Kind::NoWorkspace, "this workspace has ended")),
+    }
+}
+
+/// Runs `decide` under the journal lock once this process holds every head, so that no command
+/// is running in the workspace and none can start. Returns the locks, which the caller keeps
+/// for as long as that must stay true.
+fn transact_alone<T>(workspace: &Workspace, why: &str, mut decide: impl FnMut(&Tree) -> Result<(Vec<Event>, T)>) -> Result<(Tree, T, Vec<HeadLock>)> {
+    let mut held: Vec<(String, HeadLock)> = Vec::new();
+    loop {
+        for name in workspace.load()?.heads.keys() {
+            if !held.iter().any(|(mine, _)| mine == name) {
+                held.push((name.clone(), workspace.lock_head(name, why)?));
+            }
+        }
+        // A head can be created between reading the journal and locking. The decision is made
+        // only when the heads seen under the journal lock are exactly the ones held.
+        let (tree, value) = workspace.transact(|tree| {
+            if tree.heads.keys().all(|name| held.iter().any(|(mine, _)| mine == name)) {
+                decide(tree).map(|(events, value)| (events, Some(value)))
+            } else {
+                Ok((Vec::new(), None))
+            }
+        })?;
+        if let Some(value) = value {
+            return Ok((tree, value, held.into_iter().map(|(_, lock)| lock).collect()));
+        }
+    }
+}
+
+/// Ends the workspace and drops every change. Returns how many steps were dropped.
+pub fn discard(workspace: &Workspace) -> Result<usize> {
+    let (tree, (), _locks) = transact_alone(workspace, "discard", |tree| {
+        require_open(tree)?;
+        Ok((vec![Event::Discarded], ()))
+    })?;
+    workspace.archive()?;
+    Ok(tree.nodes.len() - 1)
+}
+
+/// Checks that every layer of a state is still on disk. pirca does not flush layers, so a
+/// crash can lose one. The error names the last step that is whole, where work can go on.
+pub fn require_layers(workspace: &Workspace, tree: &Tree, state: usize) -> Result<()> {
+    let lost = tree.ancestry(state).into_iter().rev().find(|number| tree.nodes[*number].step.as_ref().and_then(|step| step.layer.as_ref()).is_some_and(|layer| !workspace.layer_dir(&layer.id).is_dir()));
+    let Some(lost) = lost else { return Ok(()) };
+    let whole = tree.nodes[lost].parent.unwrap_or(0);
+    Err(Error::new(
+        Kind::Corrupt,
+        format!("the layer of step {lost} is gone. A crash can do that, because pirca does not flush layers to disk. Step {whole} is the last one that is whole: `pirca goto {whole}` continues from there."),
+    ))
+}
