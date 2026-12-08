@@ -1069,12 +1069,25 @@ lets anyone read it.
 
 Only real root can try that cover, and the tests on the development machine do not run as
 root. A test there reads the mount table. `sudo pirca selftest` opens the files themselves,
-and the CI runs it.
+and the CI runs it. There a user's write to the kernel's settings is refused with EACCES, by
+the mode of the file, and root's is refused with EROFS, by the cover.
 
 Two things stay true when root runs pirca. A command of root reads whatever in the view only
-root may read, `/etc/shadow` for one, and `selftest` marks that line `--`. And pirca reaches
-only what root owns or everyone may use: its user namespace maps one uid, so root's power
-over other users' files does not come along.
+root may read, `/etc/shadow` for one, and `selftest` marks that line `--`. And the jail
+reaches only what root owns or everyone may use. Its user namespace maps one uid, so root's
+power over other users' files does not come along.
+
+The first run by real root met the second of those. The CI's checkout is under a home
+directory with mode 750, and from inside the jail root could not open pirca's own program.
+pirca said that the file "does not exist: Permission denied". The message now gives the path
+and the error. When the caller is root it adds that the jail reaches only what root owns and
+what everyone may use, and that pirca should be started by the user who owns the files.
+
+In a directory that others may read, the jail is built, and root's commands read another
+user's files and cannot change them. Appending to such a file ends with "Permission denied".
+A new file and a deletion go through, and the commit writes them as root. That was seen with
+a root made by `unshare --map-root-user --map-auto`, which is also how a test reaches the
+message without privilege.
 
 ### A commit asks before it begins
 
@@ -1212,6 +1225,37 @@ A second run went the same way, with two calls, the same `cd` and the same `echo
 status. That is two runs of one model on a task of two steps. It shows that a model can do its work through these tools. It does not show how
 often, and no model has called `race` or `undo`.
 
+### The first machines that were not the author's
+
+Everything above was built and measured on one machine. It has x86-64 with 16 processors,
+Linux 7.2, btrfs and bash as `sh`, and pirca never ran there as real root. The CI runs on
+GitHub's Ubuntu 24.04 machines for x86-64 and for aarch64. They have Linux 7.0, ext4, two
+processors, dash as `sh`, and root behind `sudo`. Six things failed there that had passed at
+home.
+
+| What failed | Why | What changed |
+|---|---|---|
+| A jail test expected status 1 and got 2 | Its line ran under `sh`. A redirection that fails ends a group of commands with 2 in dash and with 1 in bash. | The line prints what happened instead of a status. |
+| Three race tests ran for minutes, and one failed | A machine gives races as many slots as it has processors. The tests ran three and four lanes that waited for each other, on two slots. pirca was right, and said "lane 2 waits. Every slot of this machine is taken, and it has 2." | Each race test brings its own slots through `PIRCA_SLOTS`. |
+| Ctrl-C for a whole race reached nobody | The test sent it with `kill -INT -<group>`. The `kill` program there, from procps-ng 4.0.4, ended with success, and no process got the signal. | The tests call `kill(2)`. |
+| The lints failed on aarch64 | An import that only the x86-64 lines of `selftest` use. | It moved into those lines. |
+| A test of the filter failed on aarch64 | It tried call 60, which is `exit` on x86-64 and `quotactl` on aarch64. The filter was right to refuse it. | Each call in the test has its number on both. |
+| `sudo pirca selftest` built no jail | Root's jail could not open a program under another user's home. | The message, as told under "Root's commands are root, and nothing more". |
+
+The note on Debian's patch for that `kill` says the program read only the first digit of a
+negative pid. The patch went upstream in procps-ng 4.0.5.
+
+Three of the six were tests that took the author's machine for granted. One was a program
+outside pirca. Two were in pirca, an import and a message. What the jail refuses, what the
+journal records and what a commit writes did not change.
+
+With those fixed, 272 tests pass on x86-64 and 271 on aarch64, where one test is about
+x86-64 alone. As a user, `selftest` holds 30 lines on x86-64 and 28 on aarch64, which has no
+x32 calls and no `int 0x80`. As root, the line about `/etc/shadow` becomes a `--`, and 29
+and 27 hold. A second workflow builds a static binary with musl for each architecture. It
+runs `selftest` with that binary, as a user and as root, and then a whole session from the
+first command to the commit.
+
 ### One binary crate
 
 The code started as a library with a thin binary. It is now a binary only. A library exports
@@ -1244,10 +1288,12 @@ dead code is a warning the day it dies.
   Unix sockets of the host, and `selftest` reports it. `--net host` also reaches every service
   that listens on the machine. There is no network between none and all.
 - A step has no limit on memory. A command can take all the machine has.
-- When root runs pirca, a command reads what only root may read in the view, and pirca cannot
-  write a directory that belongs to another user.
-- pirca has run on x86-64 only. The system call numbers and the SHA-256 instructions for
-  aarch64 are in the code and have not run anywhere yet.
+- When root runs pirca, a command reads what only root may read in the view. It cannot change
+  a file that belongs to another user, and what it creates among such files is committed as
+  root's.
+- Every figure in this document was measured on one x86-64 machine. On aarch64 the CI runs
+  the tests and `selftest` on one kind of machine, whose processor has the SHA-256
+  instructions. Nothing was timed there.
 - `selftest` does not try the IPC, UTS and cgroup namespaces, and it cannot try what nobody
   thought of.
 - A commit does not carry hard links, extended attributes or the holes of sparse files. A file

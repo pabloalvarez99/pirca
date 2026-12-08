@@ -322,6 +322,20 @@ selftest  Try, from inside a jail on this machine, what a jail is there to refus
 
 ## Install
 
+Each release has a static binary for x86-64 and one for aarch64, with its SHA-256 beside it.
+The workflow that builds them runs `selftest` and a whole session with the binary it ships.
+
+```console
+$ base=https://github.com/pabloalvarez99/pirca/releases/download/v0.1.0
+$ curl -LO $base/pirca-v0.1.0-x86_64-linux.tar.gz
+$ curl -LO $base/pirca-v0.1.0-x86_64-linux.tar.gz.sha256
+$ sha256sum -c pirca-v0.1.0-x86_64-linux.tar.gz.sha256
+$ tar -xzf pirca-v0.1.0-x86_64-linux.tar.gz
+$ pirca-v0.1.0-x86_64-linux/pirca selftest
+```
+
+Or build it with Cargo. There are no dependencies to fetch.
+
 ```console
 $ cargo install --git https://github.com/pabloalvarez99/pirca
 ```
@@ -332,7 +346,7 @@ pirca needs:
 - A user who may create user namespaces, which is the default on most distributions.
   Ubuntu 24.04 restricts it through AppArmor, and `sudo sysctl -w
   kernel.apparmor_restrict_unprivileged_userns=0` lifts that.
-- Rust 1.87 or newer to build it.
+- Rust 1.87 or newer, if you build it.
 
 Its state lives in `$XDG_STATE_HOME/pirca`, which is `~/.local/state/pirca` by default, or
 where `PIRCA_STORE` says. This is version 0.1.0, and the format of that store is not frozen.
@@ -416,6 +430,8 @@ Other figures, each with its conditions in the design document:
 - A commit does not carry hard links, extended attributes or the holes of sparse files.
 - It runs on Linux only. It was built and measured on x86-64. CI builds and tests it on
   aarch64 as well.
+- It does not carry root's power into the jail. When root runs pirca, its commands reach
+  what root owns and what everyone may use. Run pirca as the user who owns the files.
 - No agent's own program has run under `pirca run` yet. Such a program needs the network and
   its credentials inside the jail, and the person who starts it has to name both.
 
@@ -423,7 +439,7 @@ The design document lists the open questions one by one.
 
 ## How it is tested
 
-- 166 unit tests and 105 tests that run the real binary: every verb, the jail from the
+- 166 unit tests and 106 tests that run the real binary: every verb, the jail from the
   inside, the shell through a pseudo terminal, the races, and the MCP server spoken to by
   hand.
 - A model test checks the property everything else depends on, against the kernel itself.
@@ -435,7 +451,8 @@ The design document lists the open questions one by one.
 - Seeded faults make a guard fail on purpose. With binds that lost their read-only flag,
   Landlock has to stop six kinds of write. With the system call filter off, `selftest` has to
   say so.
-- CI runs all of it, and then `selftest` as a user and as root.
+- CI runs all of it on x86-64 and on aarch64, and then `selftest` as a user and as root. It
+  also builds pirca with Rust 1.87, the oldest version the manifest allows.
 
 ## Prior art
 
