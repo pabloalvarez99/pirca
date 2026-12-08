@@ -2,8 +2,9 @@
 //!
 //! The order of events is what makes a commit safe to interrupt:
 //!
-//! 1. With every head locked, work out what differs, look for conflicts, and read every file
-//!    that is about to be written to check it against its manifest. Nothing is written yet.
+//! 1. With every head locked, work out what differs, look for conflicts, read every file
+//!    that is about to be written to check it against its manifest, and ask the kernel
+//!    whether each directory that gets a change can be written to. Nothing is written yet.
 //! 2. Record `committing` in the journal, and wait for the disk to have it.
 //! 3. Write. Each file is copied beside its destination and renamed over it.
 //! 4. Wait for the disk to have the real directory's file system, then record `committed`.
@@ -12,6 +13,10 @@
 //! If pirca dies during step 3 or 4, the journal says so, and running `commit` again repeats
 //! the comparison, finds only what is still missing, and finishes. A commit is therefore not
 //! atomic against a crash. It is resumable, and each file changes atomically.
+//!
+//! A commit can also be stopped in step 3 by something step 1 could not foresee, a disk that
+//! fills up for one. Then it says what was left, and there are two ways on: `commit` again
+//! once the cause is gone, or `discard --force`, which gives up the rest.
 
 use super::diff::Counts;
 use super::{require_layers, transact_alone};
@@ -24,6 +29,7 @@ use crate::store::tree::Status;
 use crate::store::view::{self, Change, Node, NodeKind, Origin, View};
 use crate::store::Workspace;
 use crate::sys;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -88,15 +94,22 @@ pub fn commit(workspace: &Workspace, head: &str, force: bool) -> Result<Report> 
         }
     }
     verify(&changes, &workspace.root)?;
-    if tree.status == Status::Open {
+    let begun = tree.status != Status::Open;
+    // Past this point a failure leaves the real directory partly written.
+    let unfinished = |error: Error| {
+        let ways = format!("The commit had begun, so part of it may be written to {}. `pirca commit` finishes it once the cause is gone. `pirca discard --force` gives up the rest and leaves what is written.", workspace.root.display());
+        Error::new(error.kind, format!("{}\n{ways}", error.message))
+    };
+    writable(&changes, &workspace.root).map_err(|refused| if begun { unfinished(refused) } else { refused })?;
+    if !begun {
         workspace.transact(|_| Ok((vec![Event::Committing { head: head.to_string() }], ())))?;
     }
 
     crash::point("commit-started", 1);
 
     let temp_name = format!(".pirca-{}.tmp", workspace.dir.file_name().and_then(|name| name.to_str()).unwrap_or("commit"));
-    let skipped = apply(&workspace.root, &changes, &temp_name)?;
-    File::open(&workspace.root).and_then(|root| sys::sync_filesystem(&root)).context(|| format!("flushing {} to disk", workspace.root.display()))?;
+    let skipped = apply(&workspace.root, &changes, &temp_name).map_err(unfinished)?;
+    File::open(&workspace.root).and_then(|root| sys::sync_filesystem(&root)).context(|| format!("flushing {} to disk", workspace.root.display())).map_err(unfinished)?;
     crash::point("commit-written", 1);
 
     workspace.transact(|tree| Ok((vec![Event::Committed { state: tree.nodes[state].id }], ())))?;
@@ -120,6 +133,33 @@ fn verify(changes: &[Change], root: &Path) -> Result<()> {
                 Kind::Corrupt,
                 format!("{} is not what its step wrote: {} holds {} and its manifest says {}. Nothing was written to {}.", change.path.display(), after.location.display(), found.short(), expected.short(), root.display()),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Asks the kernel whether the real directory lets every change be made, before the first
+/// one is. A commit that finds out in the middle leaves the directory partly written.
+fn writable(changes: &[Change], root: &Path) -> Result<()> {
+    let refuse = |what: String| Err(Error::new(Kind::Refused, format!("{what} Nothing was written, and the workspace is as it was.")));
+    let mut asked = BTreeSet::new();
+    for change in changes {
+        let target = root.join(&change.path);
+        // A name is added, replaced or removed in the directory that holds it. A directory
+        // that is not there yet is made by an earlier change, and pirca can write to what
+        // it makes.
+        if let Some(parent) = target.parent() {
+            if asked.insert(parent.to_path_buf()) && fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()) {
+                if let Err(error) = sys::can_change_dir(parent) {
+                    return refuse(format!("{} cannot be written to: {error}.", parent.display()));
+                }
+            }
+        }
+        // A directory that stays gets the mode its step gave it, and only its owner sets one.
+        if let (Some(Node { kind: NodeKind::Dir, .. }), Some(Node { kind: NodeKind::Dir, .. })) = (&change.before, &change.after) {
+            if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir() && meta.uid() != sys::uid()) {
+                return refuse(format!("the mode of {} cannot be set, because the directory belongs to another user.", target.display()));
+            }
         }
     }
     Ok(())

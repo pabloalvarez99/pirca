@@ -183,7 +183,7 @@ impl Server {
     fn workspace_to_run_in(&self) -> Result<(Workspace, bool)> {
         let (workspace, opened) = ops::find_or_open(&self.store, &self.options.dir, self.options.root.as_deref(), &self.options.policy)?;
         if opened {
-            eprintln!("pirca: opened a workspace on {}", workspace.root.display());
+            ops::announce(&workspace);
         }
         Ok((workspace, opened))
     }

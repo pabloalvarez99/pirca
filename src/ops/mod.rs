@@ -16,7 +16,9 @@ use crate::error::{Context, Error, Kind, Result};
 use crate::policy;
 use crate::store::journal::{Event, Opened};
 use crate::store::tree::{Status, Tree};
+use crate::store::view::{self, View};
 use crate::store::{HeadLock, Store, Workspace};
+use crate::sys;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -115,14 +117,53 @@ pub(crate) fn transact_alone<T>(workspace: &Workspace, why: &str, mut decide: im
     }
 }
 
-/// Ends the workspace and drops every change. Returns how many steps were dropped.
-pub fn discard(workspace: &Workspace) -> Result<usize> {
-    let (tree, (), _locks) = transact_alone(workspace, "discard", |tree| {
-        require_open(tree)?;
-        Ok((vec![Event::Discarded], ()))
+/// Tells whoever opened a workspace that it is open, and what they would rather hear now
+/// than at the end: that nothing done in it can be committed.
+pub fn announce(workspace: &Workspace) {
+    let root = workspace.root.display();
+    eprintln!("pirca: opened a workspace on {root}");
+    if let Err(error) = sys::can_change_dir(&workspace.root) {
+        eprintln!("pirca: {root} cannot be written to ({error}), so a commit there will be refused. Steps, `pirca diff` and `pirca status` work all the same.");
+    }
+}
+
+/// What a discard dropped.
+pub struct Discarded {
+    pub steps: usize,
+    /// When a commit had begun and was given up: its head, and how many of its paths were
+    /// not written yet, if that could still be told.
+    pub given_up: Option<(String, Option<usize>)>,
+}
+
+/// Ends the workspace and drops every change.
+///
+/// A commit that has begun and not finished leaves the real directory partly written, and
+/// then a discard is refused, because `commit` can still finish the job. With `force` the
+/// rest of that commit is given up, and what it wrote stays.
+pub fn discard(workspace: &Workspace, force: bool) -> Result<Discarded> {
+    let (tree, begun, _locks) = transact_alone(workspace, "discard", |tree| {
+        let begun = match &tree.status {
+            Status::Committing(head) if force => Some(head.clone()),
+            Status::Committing(head) => {
+                return Err(Error::new(
+                    Kind::Refused,
+                    format!("a commit of head {head:?} was interrupted, and part of it may be written to {}. `pirca commit` finishes it. `pirca discard --force` gives up the rest and leaves what is written.", workspace.root.display()),
+                ))
+            }
+            _ => {
+                require_open(tree)?;
+                None
+            }
+        };
+        Ok((vec![Event::Discarded], begun))
     })?;
+    // What still differs from the real directory is what the commit had not written.
+    let given_up = begun.map(|head| {
+        let left = tree.head(&head).and_then(|state| view::changes(&View::base(&workspace.root), &View::at(workspace, &tree, state)?)).ok().map(|changes| changes.len());
+        (head, left)
+    });
     workspace.archive()?;
-    Ok(tree.nodes.len() - 1)
+    Ok(Discarded { steps: tree.nodes.len() - 1, given_up })
 }
 
 /// Ends a workspace that has no step, and says whether it did. A caller that opened a

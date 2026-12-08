@@ -162,7 +162,7 @@ const VERBS: &[Verb] = &[
         call: run_again,
     },
     Verb { name: "verify", synopsis: "", about: "Read every layer again and compare it with what the journal recorded", flags: &["--head"], takes_command: false, call: check },
-    Verb { name: "discard", synopsis: "", about: "End the workspace and drop every change", flags: &[], takes_command: false, call: discard },
+    Verb { name: "discard", synopsis: "[--force]", about: "End the workspace and drop every change", flags: &["--force"], takes_command: false, call: discard },
     Verb { name: "ls", synopsis: "", about: "List every open workspace", flags: &[], takes_command: false, call: list },
     Verb { name: "selftest", synopsis: "", about: "Try, from inside a jail on this machine, what a jail is there to refuse", flags: &[], takes_command: false, call: test_the_jail },
 ];
@@ -429,7 +429,7 @@ fn workspace_for(invocation: &Invocation, cwd: &Path) -> Result<(Workspace, bool
     let root = invocation.value("--root").map(Path::new);
     let (workspace, opened) = ops::find_or_open(&Store::locate()?, cwd, root, &invocation.policy_request()?)?;
     if opened {
-        eprintln!("pirca: opened a workspace on {}", workspace.root.display());
+        ops::announce(&workspace);
     }
     Ok((workspace, opened))
 }
@@ -792,7 +792,7 @@ fn status(invocation: &Invocation, out: &mut String) -> Result<i32> {
         }
     }
     match &tree.status {
-        Status::Committing(head) => say!(out, "\nA commit of head {head:?} was interrupted. Run `pirca commit --head {head}` to finish it."),
+        Status::Committing(head) => say!(out, "\nA commit of head {head:?} was interrupted. `pirca commit --head {head}` finishes it. `pirca discard --force` gives up the rest and leaves what is written."),
         _ => say!(out, "Nothing has been written to {}.", workspace.root.display()),
     }
     Ok(0)
@@ -1049,8 +1049,15 @@ fn check(invocation: &Invocation, out: &mut String) -> Result<i32> {
 
 fn discard(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
-    let steps = ops::discard(&workspace)?;
-    say!(out, "discarded {} on {}. The directory is as it was.", show::count(steps as u64, "step", "steps"), workspace.root.display());
+    let dropped = ops::discard(&workspace, invocation.has("--force"))?;
+    let steps = show::count(dropped.steps as u64, "step", "steps");
+    match dropped.given_up {
+        None => say!(out, "discarded {steps} on {}. The directory is as it was.", workspace.root.display()),
+        Some((head, left)) => {
+            let left = left.map_or("The rest of it".to_string(), |left| format!("{} it had not written", show::count(left as u64, "path", "paths")));
+            say!(out, "discarded {steps} on {}. A commit of head {head:?} had begun there. {left} will not be written, and what it wrote stays.", workspace.root.display());
+        }
+    }
     Ok(0)
 }
 

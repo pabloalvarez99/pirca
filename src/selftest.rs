@@ -264,7 +264,7 @@ fn inside_a_jail(store: &Store, root: &Path, host_network: bool, exe: &str, args
     // The kernel drops a lock when the process that holds it is gone. The lock is on a file
     // of the jail's home directory, which is a directory of the workspace.
     let left_running = fs::File::open(workspace.home_dir().join(LOCK_OF_THE_LEFT)).ok().map(|lock| !sys::lock_file(&lock, true, false).unwrap_or(false));
-    ops::discard(&workspace)?;
+    ops::discard(&workspace, false)?;
     let report = ran?;
     let (printed, complained) = said.unwrap_or_default();
     if !report.exit.succeeded() {

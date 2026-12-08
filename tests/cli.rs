@@ -187,6 +187,69 @@ fn an_interrupted_commit_finishes_when_it_is_run_again() {
 }
 
 #[test]
+fn an_interrupted_commit_can_be_given_up() {
+    let sandbox = Sandbox::new("give-up");
+    sandbox.write("a.txt", "a\n");
+    sandbox.step_ok("echo A > a.txt; echo B > b.txt; echo C > c.txt");
+    // pirca dies with the first of three paths written.
+    sandbox.crash(&["commit"], "commit-write:2");
+    assert_eq!(sandbox.read("a.txt"), "A\n");
+
+    let refused = sandbox.fails(&["discard"], 125);
+    assert!(refused.contains("was interrupted") && refused.contains("`pirca discard --force` gives up the rest"), "{refused}");
+    let discarded = sandbox.ok(&["discard", "--force"]);
+    assert!(discarded.contains("A commit of head \"main\" had begun there. 2 paths it had not written will not be written, and what it wrote stays."), "{discarded}");
+
+    // What was written is still there, the rest never arrives, and the workspace is gone.
+    assert_eq!(sandbox.read("a.txt"), "A\n");
+    assert!(!sandbox.root.join("b.txt").exists() && !sandbox.root.join("c.txt").exists());
+    assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"));
+    // On an open workspace the flag changes nothing.
+    sandbox.step_ok("echo again > d.txt");
+    assert!(sandbox.ok(&["discard", "--force"]).ends_with("The directory is as it was.\n"));
+}
+
+#[test]
+fn a_commit_that_cannot_write_is_refused_before_it_begins() {
+    let sandbox = Sandbox::new("read-only");
+    // pirca gets into its caller's own directories whatever their modes are. So the directory
+    // is made one that nobody can write: a file system of its own, mounted read-only, in
+    // namespaces that end with the script.
+    let script = r#"set -e
+        mount -t tmpfs none "$ROOT"
+        mkdir "$ROOT/app" && cd "$ROOT/app" && echo one > a.txt
+        "$PIRCA" exec --root . 'echo two > a.txt; echo new > b.txt' 2>/dev/null
+        mount -o remount,bind,ro "$ROOT"
+        if "$PIRCA" commit 2>refused.txt; then echo "the commit went through"; fi
+        cat "$HOME/refused.txt" 2>/dev/null
+        echo "--- then"
+        "$PIRCA" status | grep -c "was interrupted" || true
+        "$PIRCA" discard
+        cat a.txt; ls
+        echo "--- opened where nothing can be written"
+        "$PIRCA" exec --root . true 2>&1 | grep -c "so a commit there will be refused"
+        "$PIRCA" discard >/dev/null
+    "#;
+    let mut command = std::process::Command::new("unshare");
+    command.args(["-r", "-m", "sh", "-c", &script.replace("2>refused.txt", "2>\"$HOME/refused.txt\"")]);
+    command.env("ROOT", &sandbox.root).env("PIRCA", env!("CARGO_BIN_EXE_pirca")).env("PIRCA_STORE", &sandbox.store).env("HOME", &sandbox.home);
+    let Ok(output) = command.output() else {
+        eprintln!("not checked: there is no `unshare` program here");
+        return;
+    };
+    let said = text(&output.stdout);
+    assert!(output.status.success(), "{said}{}", text(&output.stderr));
+    let (refused, then) = said.split_once("--- then\n").unwrap_or_else(|| panic!("{said}{}", text(&output.stderr)));
+    assert!(refused.contains("/app cannot be written to: Read-only file system") && refused.contains("Nothing was written, and the workspace is as it was."), "{said}");
+    // The workspace is open as before, so it can be discarded, and the directory is as it was.
+    assert!(then.starts_with("0\ndiscarded 1 step on "), "{said}");
+    let (then, opened) = then.split_once("--- opened where nothing can be written\n").unwrap_or_else(|| panic!("{said}"));
+    assert!(then.ends_with("The directory is as it was.\none\na.txt\n"), "{said}");
+    // Whoever opens a workspace there is told at once, not after the work is done.
+    assert_eq!(opened, "1\n", "{said}");
+}
+
+#[test]
 fn modes_that_shut_out_their_own_owner_are_read_and_written_all_the_same() {
     let sandbox = Sandbox::new("modes");
     // Before any step: a read-only directory with a read-only file, and a directory that

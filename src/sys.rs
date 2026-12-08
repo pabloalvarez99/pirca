@@ -280,6 +280,21 @@ pub fn send_signal(pid: Pid, sig: i32) -> io::Result<()> {
     cvt(unsafe { kill(pid.0, sig) }).map(drop)
 }
 
+/// Asks the kernel whether this process may add and remove names in the directory `path`,
+/// with the identity and the capabilities it has now. libc's `access` asks on behalf of the
+/// real uid and leaves the capabilities out. That is the wrong question inside pirca's own
+/// user namespace, where a capability is what lets pirca into the caller's closed
+/// directories.
+pub fn can_change_dir(path: &Path) -> io::Result<()> {
+    const SYS_FACCESSAT2: c_long = 439;
+    const AT_FDCWD: c_int = -100;
+    const AT_EACCESS: c_int = 0x200;
+    const WRITE_AND_SEARCH: c_int = 2 | 1;
+    let path = cstr(path)?;
+    // SAFETY: the pointer is a NUL-terminated string that outlives the call.
+    cvt_long(unsafe { syscall(SYS_FACCESSAT2, AT_FDCWD, path.as_ptr(), WRITE_AND_SEARCH, AT_EACCESS) }).map(drop)
+}
+
 pub fn uid() -> u32 {
     // SAFETY: `getuid` cannot fail and takes no arguments.
     unsafe { getuid() }
