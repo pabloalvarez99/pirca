@@ -55,7 +55,7 @@ impl Sandbox {
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pirca"));
         command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home);
-        for unset in ["PIRCA_CRASH_AT", "PIRCA_TERM_AT", "PIRCA_SQUASH"] {
+        for unset in ["PIRCA_CRASH_AT", "PIRCA_TERM_AT", "PIRCA_SQUASH", "PIRCA_FAULT"] {
             command.env_remove(unset);
         }
         command.envs(self.env.iter().map(|(name, value)| (name, value)));

@@ -949,6 +949,7 @@ fn show_policy(invocation: &Invocation, out: &mut String) -> Result<i32> {
     for line in policy::describe(&tree.opened.policy, &workspace.root) {
         say!(out, "{line}");
     }
+    say!(out, "landlock     {}", jail::fence_support().describe());
     let names: Vec<&str> = tree.opened.env.iter().map(|(name, _)| name.as_str()).collect();
     say!(out, "environment  {}", names.join(" "));
     Ok(0)

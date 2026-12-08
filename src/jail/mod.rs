@@ -2,21 +2,26 @@
 //!
 //! The whole module is one function, [`run`]. The caller describes the view as data, a [`Spec`],
 //! and the command as an [`Exec`]. Everything else stays in here: the namespaces, the mount
-//! table, `pivot_root`, the system call filter, the init process and the capture of output.
+//! table, `pivot_root`, the Landlock rules, the system call filter, the init process and the
+//! capture of output.
 //!
 //! ```text
 //! pirca                 host namespaces, the caller's uid
 //!  └─ init              pid 1 of a new pid namespace, inside new user, mount, ipc, uts,
 //!      │                cgroup and (unless shared) network namespaces. Builds the view,
 //!      │                then only waits.
-//!      └─ command       no capabilities, no way to gain any, filtered system calls
+//!      └─ command       no capabilities, no way to gain any, writes fenced a second
+//!                       time by Landlock, filtered system calls
 //! ```
 //!
 //! When the command ends, init ends, and the kernel kills whatever else is left in the pid
 //! namespace. Nothing survives a step.
 
+mod fence;
 mod init;
 mod seccomp;
+
+pub use fence::{support as fence_support, Support as FenceSupport};
 
 use crate::error::{Error, Kind, Result};
 use crate::sys;
@@ -51,8 +56,6 @@ pub enum Mount {
     Overlay { target: PathBuf, base: PathBuf, lower_dir: PathBuf, lower_names: Vec<String>, squash: Option<PathBuf>, scratch: PathBuf },
     /// An empty in-memory filesystem.
     Tmpfs { target: PathBuf, size_mb: u32, mode: u32 },
-    /// An empty directory in the skeleton of the root.
-    Dir { target: PathBuf },
     Symlink { target: PathBuf, points_to: PathBuf },
     /// Hides whatever is at `target`: a directory becomes empty, a file becomes `/dev/null`.
     /// A target that does not exist is skipped.
@@ -70,7 +73,7 @@ impl Mount {
     /// Where in the jail this mount goes, for the kinds that are placed by path.
     pub fn target(&self) -> Option<&std::path::Path> {
         match self {
-            Mount::Bind { target, .. } | Mount::Overlay { target, .. } | Mount::Tmpfs { target, .. } | Mount::Dir { target } | Mount::Symlink { target, .. } | Mount::Mask { target } => Some(target),
+            Mount::Bind { target, .. } | Mount::Overlay { target, .. } | Mount::Tmpfs { target, .. } | Mount::Symlink { target, .. } | Mount::Mask { target } => Some(target),
             Mount::Proc | Mount::Sys | Mount::Dev { .. } => None,
         }
     }

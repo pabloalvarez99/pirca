@@ -118,7 +118,7 @@ impl Inside {
                     self.place(&normalize(&parent.join(points_to).join(below)), hops + 1)
                 }
                 Mount::Dev { .. } if at_target => Place::Devices,
-                Mount::Proc | Mount::Sys | Mount::Tmpfs { .. } | Mount::Dir { .. } if at_target => Place::Bare,
+                Mount::Proc | Mount::Sys | Mount::Tmpfs { .. } if at_target => Place::Bare,
                 _ => Place::Nothing,
             };
         }

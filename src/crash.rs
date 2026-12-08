@@ -9,7 +9,11 @@
 //! `PIRCA_TERM_AT` in the same way makes pirca send itself SIGTERM at the point, as if
 //! someone had told it to stop at that very moment.
 //!
-//! A release build has no such points.
+//! The jail has two fences, and the second one only shows when the first has a hole. Setting
+//! `PIRCA_FAULT` to the name of a mistake makes pirca make it, so that a test can check that
+//! something else catches it.
+//!
+//! A release build has none of this.
 
 /// Aborts here, or sends this process SIGTERM, if the environment asks for it. `visit`
 /// counts from 1.
@@ -29,3 +33,15 @@ pub fn point(name: &str, visit: usize) {
 #[cfg(not(debug_assertions))]
 #[inline(always)]
 pub fn point(_name: &str, _visit: usize) {}
+
+/// True when the environment asks for the mistake called `name` to be made.
+#[cfg(debug_assertions)]
+pub fn fault(name: &str) -> bool {
+    std::env::var("PIRCA_FAULT").is_ok_and(|wanted| wanted == name)
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn fault(_name: &str) -> bool {
+    false
+}

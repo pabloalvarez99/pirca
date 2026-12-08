@@ -11,8 +11,9 @@
 //! S<TAB>signal                         the command was killed by a signal
 //! ```
 
+use super::fence::{self, Fence};
 use super::{seccomp, Exec, Mount, Network, Spec};
-use crate::sys;
+use crate::{crash, sys};
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -110,6 +111,9 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
 
     sys::set_hostname(&spec.hostname).stage("hostname", || spec.hostname.clone())?;
     build_root(spec)?;
+    // The rules are made here, on the root as the command will see it. They come into force
+    // in the command's own process: init is done with the file system.
+    let fence = fence::raise(spec).map_err(|refused| Failure { stage: "landlock", errno: refused.error.raw_os_error().unwrap_or(0), detail: refused.place })?;
     std::env::set_current_dir(&exec.cwd).stage("cwd", || exec.cwd.display().to_string())?;
     if spec.network == Network::Isolated {
         sys::loopback_up().stage("loopback", String::new)?;
@@ -130,7 +134,7 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
 
     match sys::clone3(0).stage("init", || "fork".into())? {
         sys::Fork::Child => {
-            let failure = start_command(exec, command_mask);
+            let failure = start_command(exec, command_mask, fence.as_ref());
             write_failure(report, &failure);
             sys::exit_now(127)
         }
@@ -147,12 +151,15 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
 
 /// Runs in the command's own process, after the fork and before `execve`. Returns only when the
 /// command could not be started.
-fn start_command(exec: &Exec, command_mask: sys::SigSet) -> Failure {
+fn start_command(exec: &Exec, command_mask: sys::SigSet, fence: Option<&Fence>) -> Failure {
     let result = (|| {
         sys::set_signal_mask(&command_mask).stage("exec", || "signal mask".into())?;
         // Rust ignores SIGPIPE at startup. A command that inherits that never notices when the
         // reader of its output goes away.
         sys::reset_signal(sys::SIGPIPE);
+        if let Some(fence) = fence {
+            fence.close().stage("landlock", || "putting the rules in force".into())?;
+        }
         sys::install_seccomp_filter(&seccomp::filter()).stage("seccomp", String::new)?;
         Ok(())
     })();
@@ -353,13 +360,13 @@ impl Assembly {
         let nosuid_nodev = sys::MS_NOSUID | sys::MS_NODEV;
         let shown = |path: &Path| path.display().to_string();
         match mount {
-            Mount::Dir { target } => self.jail.make_dir(checked(target)?).map(drop).stage("mountpoint", || shown(target)),
             Mount::Symlink { target, points_to } => self.jail.make_symlink(checked(target)?, points_to).stage("symlink", || shown(target)),
             Mount::Bind { source, target, writable } => {
                 let from = self.host.open(checked(source)?).stage("bind", || format!("{} does not exist", source.display()))?;
                 let dir = is_dir(&from).stage("bind", || shown(source))?;
                 let to = self.jail.make(checked(target)?, dir).stage("mountpoint", || shown(target))?;
-                let attrs = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | if *writable { 0 } else { sys::MOUNT_ATTR_RDONLY };
+                let read_only = !*writable && !crash::fault("binds-lose-read-only");
+                let attrs = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | if read_only { sys::MOUNT_ATTR_RDONLY } else { 0 };
                 bind(&from, &to, true, attrs).stage("bind", || shown(source))
             }
             Mount::Tmpfs { target, size_mb, mode } => {
@@ -444,7 +451,7 @@ impl Assembly {
         mount_new("tmpfs", sys::MS_NOSUID, Some("mode=0755,size=4m"), &to)?;
         let dev = Path::new("/dev");
         // Device nodes cannot be created without privilege, so the host's own are bound in.
-        for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        for name in fence::DEVICES {
             let device = dev.join(name);
             bind(&self.host.open(&device)?, &self.jail.make(&device, false)?, false, 0)?;
         }

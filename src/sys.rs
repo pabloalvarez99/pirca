@@ -274,6 +274,7 @@ pub const ENOENT: i32 = 2;
 pub const EACCES: i32 = 13;
 pub const ENOSYS: i32 = 38;
 pub const ENODATA: i32 = 61;
+pub const EBADFD: i32 = 77;
 pub const ENOTSUP: i32 = 95;
 
 pub fn send_signal(pid: Pid, sig: i32) -> io::Result<()> {
