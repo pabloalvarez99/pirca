@@ -7,9 +7,9 @@
 //!     manifests/<id>           what each layer holds, with a hash per file, see `layer`
 //!     heads/<name>/root/       where the next step on that head writes: `upper` and `work`
 //!     heads/<name>/tool-<i>/   the same pair for each toolchain directory, kept between steps
+//!     heads/<name>/tmp/        the /tmp that commands on that head see
 //!     heads/<name>.lock        held while a step runs on that head
 //!     home/                    the private home directory commands see
-//!     tmp/                     the /tmp commands see
 //!     out/                     captured output
 //! <store>/closed/              journals of workspaces that were committed or discarded
 //! ```
@@ -111,7 +111,7 @@ impl Store {
         // Build the workspace aside and move it into place, so that a workspace directory either
         // does not exist or is complete.
         let staging = parent.join(format!(".new-{}", random_name(10)?));
-        for sub in ["layers", "manifests", "heads", "home", "tmp", "out"] {
+        for sub in ["layers", "manifests", "heads", "home", "out"] {
             fs::create_dir_all(staging.join(sub)).context(|| format!("creating {}", staging.display()))?;
         }
         let (line, _) = journal::encode(0, now_ms(), journal::NO_PREVIOUS, &Event::Opened(opened));
@@ -195,8 +195,13 @@ impl Workspace {
         self.dir.join("home")
     }
 
-    pub fn tmp_dir(&self) -> PathBuf {
-        self.dir.join("tmp")
+    /// The `/tmp` of the commands on a head, created if it is not there. Each head has its
+    /// own, because two heads can run commands at the same time, and commands put files
+    /// with fixed names there.
+    pub fn tmp_dir(&self, head: &str) -> Result<PathBuf> {
+        let dir = self.head_dir(head).join("tmp");
+        fs::create_dir_all(&dir).context(|| format!("creating {}", dir.display()))?;
+        Ok(dir)
     }
 
     pub fn out_dir(&self) -> PathBuf {
@@ -210,7 +215,7 @@ impl Workspace {
     /// Takes the lock that says "a command is running on this head". `doing` is shown to
     /// whoever finds the head busy.
     pub fn lock_head(&self, head: &str, doing: &str) -> Result<HeadLock> {
-        check_head_name(head)?;
+        check_head_path(head)?;
         let path = self.dir.join("heads").join(format!("{head}.lock"));
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).context(|| format!("opening {}", path.display()))?;
         if !sys::lock_file(&file, true, false).context(|| "locking the head".into())? {
@@ -323,6 +328,18 @@ pub struct HeadLock {
 }
 
 /// Head names become directory names and appear in mount options, so they are kept plain.
+/// Whether a head's name can be part of a path under `heads`. This admits the names a person
+/// may give and the names of lanes, which hold a dot so that no person's head can be one.
+fn check_head_path(name: &str) -> Result<()> {
+    let plain = !name.is_empty() && name.len() <= 48 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.') && !name.starts_with(['-', '.']);
+    if plain {
+        Ok(())
+    } else {
+        Err(Error::new(Kind::Usage, format!("{name:?} is not the name of a head")))
+    }
+}
+
+/// Whether a person may give a head this name.
 pub fn check_head_name(name: &str) -> Result<()> {
     let plain = !name.is_empty() && name.len() <= 32 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') && !name.starts_with('-');
     if plain {

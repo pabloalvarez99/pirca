@@ -70,6 +70,24 @@ fn the_shell_that_runs_a_line_does_not_catch_the_interrupt_signal() {
     assert_eq!(printed.lines().count(), 2, "{printed}");
 }
 
+/// A signal that reaches pirca while a command runs stops the command, and the step says
+/// so. One that arrives a moment later finds no command to stop. It must not stop pirca
+/// before the step is recorded, or a command would have run with nothing to show for it.
+#[test]
+fn a_command_that_ran_is_a_step_even_when_pirca_is_told_to_stop_right_after_it() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new("exec-told");
+    let told = sandbox.command(&["exec", "--root", ".", "echo done > done.txt"]).env("PIRCA_TERM_AT", "step-ran").output().unwrap();
+    assert!(text(&told.stderr).contains("telling itself to stop at step-ran"), "{}", text(&told.stderr));
+    assert_eq!(told.status.signal(), Some(15), "pirca stops as it was told to, once the step is recorded: {:?}", told.status);
+
+    let log = sandbox.ok(&["log"]);
+    assert!(log.lines().any(|line| line.contains("exited 0") && line.contains("echo done > done.txt")), "{log}");
+    assert_eq!(sandbox.ok(&["diff", "--summary"]), "A done.txt  5 B\n");
+    // Nothing is left half done: the next command runs on top of that step.
+    assert_eq!(sandbox.step_ok("cat done.txt"), "done\n");
+}
+
 #[test]
 fn several_arguments_are_a_command_and_reach_it_unchanged() {
     let sandbox = Sandbox::new("exec-args");

@@ -52,7 +52,7 @@ impl Sandbox {
     /// `pirca` with these arguments, set to run in the root with this sandbox's store and home.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pirca"));
-        command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home).env_remove("PIRCA_CRASH_AT");
+        command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home).env_remove("PIRCA_CRASH_AT").env_remove("PIRCA_TERM_AT");
         command
     }
 

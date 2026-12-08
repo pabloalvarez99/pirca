@@ -204,7 +204,7 @@ impl Line {
                 // Go as far as the candidates agree. When that is no further, show them.
                 let common = common_prefix(several.iter().map(|candidate| candidate.text.as_str()));
                 if common.len() > range.len() {
-                    self.buffer.replace(range, &common.to_string());
+                    self.buffer.replace(range, common);
                     Effect::Redraw
                 } else {
                     Effect::List(several.iter().map(|candidate| candidate.label.clone()).collect())
@@ -403,7 +403,7 @@ mod tests {
 
     impl Assist for Words {
         fn is_complete(&self, text: &str) -> bool {
-            text.matches('"').count() % 2 == 0
+            text.matches('"').count().is_multiple_of(2)
         }
 
         fn complete(&mut self, text: &str, cursor: usize) -> Completion {

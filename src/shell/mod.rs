@@ -23,7 +23,7 @@ use crate::edit::{Assist, Completion, Editor, Input};
 use crate::error::{Error, Kind, Result};
 use crate::jail::Exit;
 use crate::ops;
-use crate::ops::step::{self, Io, StepReport, StepRequest};
+use crate::ops::step::{self, Io, Keep, StepReport, StepRequest};
 use crate::show;
 use crate::store::journal::Program;
 use crate::store::tree::{Status, Tree, MAIN};
@@ -254,7 +254,8 @@ impl Session<'_> {
             io: self.io,
             caller: None,
             timeout: self.options.timeout,
-            atomic: false,
+            keep: Keep::Always,
+            env: Vec::new(),
         };
         match step::step(self.workspace, request) {
             Ok(report) => {
@@ -351,7 +352,7 @@ impl Helper<'_> {
     fn offers(&self, text: &str, cursor: usize) -> Result<Completion> {
         let tree = self.workspace.load()?;
         let at = tree.head(&self.head)?;
-        let inside = Inside::at(self.workspace, &tree, at)?;
+        let inside = Inside::at(self.workspace, &tree, &self.head, at)?;
         let dir = step::shell_dir(&tree, at, &self.workspace.root, Some(&self.caller_dir));
         let heads: Vec<String> = tree.heads.keys().cloned().collect();
         let commands: Vec<(&str, &[&str])> = cli::verbs_within().map(|(name, _, _, options)| (name, options)).chain(OWN_COMMANDS.iter().map(|(name, _, _)| (*name, &[][..]))).collect();

@@ -8,9 +8,9 @@
 //! ```text
 //! /usr /etc /opt ...     the operating system, read-only
 //! /proc /sys /dev /run   fresh and private
-//! /tmp                   a directory private to the workspace
+//! /tmp                   a directory private to the head the command runs on
 //! $HOME                  a directory private to the workspace: the real home does not exist
-//! $HOME/.cargo ...       toolchains, readable; writes land in the workspace, not in the real one
+//! $HOME/.cargo ...       toolchains, readable; writes land in the workspace, kept per head
 //! the root directory     the real files, readable; writes land in the step's layer
 //! ```
 

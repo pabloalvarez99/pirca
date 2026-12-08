@@ -24,7 +24,8 @@ def text_of(result):
 async def session_with(pirca, scratch, checks):
     with open(os.path.join(scratch.root, "notes.txt"), "w") as file:
         file.write("first\n")
-    server = StdioServerParameters(command=os.path.abspath(pirca), args=["mcp", "--root", scratch.root], env=scratch.env, cwd=scratch.root)
+    # The machine may be busy, and a busy machine runs the lanes of a race one at a time.
+    server = StdioServerParameters(command=os.path.abspath(pirca), args=["mcp", "--root", scratch.root, "--max-load", "none"], env=scratch.env, cwd=scratch.root)
     async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             hello = await session.initialize()
@@ -32,7 +33,7 @@ async def session_with(pirca, scratch, checks):
 
             tools = (await session.list_tools()).tools
             names = [tool.name for tool in tools]
-            checks.append(("the list of tools", names == ["exec", "undo", "redo", "goto", "status", "diff", "log", "output"], ", ".join(names)))
+            checks.append(("the list of tools", names == ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output"], ", ".join(names)))
             hints = tools[0].annotations
             checks.append(("what `exec` can change", hints is not None and hints.destructiveHint is False and hints.openWorldHint is False, str(hints)))
 
@@ -56,6 +57,11 @@ async def session_with(pirca, scratch, checks):
 
             undone = await session.call_tool("undo", {"steps": 3})
             checks.append(("undo", not undone.isError and "to step 0" in text_of(undone), text_of(undone).strip()))
+
+            # Two lanes at once. The second is done long before the first, and the first is stopped.
+            raced = await session.call_tool("race", {"commands": ["sleep 300; echo slow > how.txt", "echo fast > how.txt"], "judge": "test -s how.txt"})
+            kept = await session.call_tool("exec", {"command": "cat how.txt"})
+            checks.append(("a race keeps the first lane that passes", not raced.isError and "lane 2 won" in text_of(raced) and text_of(kept).startswith("fast\n"), text_of(raced).splitlines()[-1]))
 
             wrong = await session.call_tool("goto", {})
             checks.append(("arguments that are wrong", wrong.isError is True and "needs the argument `step`" in text_of(wrong), text_of(wrong).strip()))

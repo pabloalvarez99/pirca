@@ -35,12 +35,19 @@ pub fn undo(workspace: &Workspace, head: &str, steps: usize) -> Result<Moved> {
     })
 }
 
-/// Moves the head forward `steps` states, each time onto the newest state that follows.
+/// Moves the head forward `steps` states, along the way it last came back. It goes to no
+/// state that the head has not been on.
 pub fn redo(workspace: &Workspace, head: &str, steps: usize) -> Result<Moved> {
     move_head(workspace, head, "redo", |tree, from| {
         let mut at = from;
         for done in 0..steps {
-            at = *tree.children(at).last().ok_or_else(|| Error::new(Kind::Usage, format!("cannot redo {steps} steps: only {done} follow step {from}")))?;
+            at = tree.next(head, at).ok_or_else(|| {
+                let why = match done {
+                    0 => format!("there is nothing to redo at step {from}. `redo` brings back steps that `undo` or `goto` went back from, and `goto` goes to any step."),
+                    _ => format!("cannot redo {steps} steps: only {done} can be brought back at step {from}"),
+                };
+                Error::new(Kind::Usage, why)
+            })?;
         }
         Ok(at)
     })

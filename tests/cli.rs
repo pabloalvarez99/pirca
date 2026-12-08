@@ -62,7 +62,7 @@ fn undo_redo_and_goto_move_the_head_through_the_states() {
 }
 
 #[test]
-fn redo_follows_the_newest_branch() {
+fn redo_goes_forward_the_way_the_head_came_back() {
     let sandbox = Sandbox::new("redo");
     sandbox.step_ok("echo first > f.txt");
     sandbox.ok(&["undo"]);
@@ -70,7 +70,12 @@ fn redo_follows_the_newest_branch() {
     sandbox.ok(&["undo"]);
     assert!(sandbox.ok(&["redo"]).starts_with("main moved from step 0 to step 2."));
     assert_eq!(sandbox.step_ok("cat f.txt"), "second\n");
-    assert!(sandbox.fails(&["redo", "5"], 2).contains("cannot redo 5 steps"));
+    // The `cat` was step 3, and the head has not come back from anything after it.
+    assert!(sandbox.fails(&["redo", "5"], 2).contains("there is nothing to redo at step 3."));
+    // `goto` to a step behind the head is a way back too, and `redo` follows it forward.
+    sandbox.ok(&["goto", "0"]);
+    assert!(sandbox.fails(&["redo", "5"], 2).contains("cannot redo 5 steps: only 2 can be brought back at step 0"));
+    assert!(sandbox.ok(&["redo", "2"]).starts_with("main moved from step 0 to step 3."));
 }
 
 #[test]

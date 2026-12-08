@@ -416,16 +416,14 @@ pub fn read(file: &mut File) -> Result<Contents> {
 /// Appends events after `contents`, which must have just been read from `file` under the
 /// journal lock. Returns the new records.
 pub fn append(file: &mut File, contents: &Contents, at_ms: u64, events: &[Event]) -> Result<Vec<Record>> {
-    let mut seq = contents.records.len() as u64;
     let mut prev = contents.records.last().map_or(NO_PREVIOUS, |record| record.hash);
     let mut text = String::new();
     let mut records = Vec::new();
-    for event in events {
+    for (seq, event) in (contents.records.len() as u64..).zip(events) {
         let (line, hash) = encode(seq, at_ms, prev, event);
         text.push_str(&line);
         text.push('\n');
         records.push(Record { seq, at_ms, prev, event: event.clone(), hash });
-        seq += 1;
         prev = hash;
     }
     if file.metadata()?.len() != contents.valid_bytes {

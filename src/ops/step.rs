@@ -2,6 +2,7 @@
 
 use super::capture::{Captured, Reader, Recorder};
 use super::require_open;
+use crate::crash;
 use crate::error::{Context, Error, Kind, Result};
 use crate::jail::{self, Exec, Exit, NoSink, Sink, Stdio, Usage};
 use crate::json::Json;
@@ -36,6 +37,28 @@ pub trait Caller {
     fn called_off(&self) -> Option<i32>;
 }
 
+/// What becomes of the files a command changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// They are the step's layer, however the command ended.
+    Always,
+    /// They are the step's layer only if the command exits with status 0.
+    IfSucceeded,
+    /// They are dropped unread. The command is there to look, as the judge of a race is.
+    Never,
+}
+
+impl Keep {
+    /// What `--atomic` asks for, or its absence.
+    pub fn atomic(atomic: bool) -> Keep {
+        if atomic {
+            Keep::IfSucceeded
+        } else {
+            Keep::Always
+        }
+    }
+}
+
 pub struct StepRequest<'a> {
     pub head: String,
     pub program: Program,
@@ -47,8 +70,10 @@ pub struct StepRequest<'a> {
     /// Who can call a recorded command off. A command at a terminal is called off there.
     pub caller: Option<&'a mut dyn Caller>,
     pub timeout: Option<Duration>,
-    /// Keep nothing the command changed unless it exits with status 0.
-    pub atomic: bool,
+    pub keep: Keep,
+    /// Variables for this command alone. The head's shell does not carry them on, even when
+    /// the command is a shell line that exports everything it has.
+    pub env: Vec<(String, String)>,
 }
 
 /// Records a command's output and listens to the one who asked for it.
@@ -155,7 +180,8 @@ fn shell_program() -> &'static str {
 }
 
 /// Reads what the wrapper wrote on descriptor 3. Anything malformed means "no change known".
-fn parse_shell_state(bytes: &[u8]) -> Option<ShellState> {
+/// The variables named in `passing` were given to this one command and are left out.
+fn parse_shell_state(bytes: &[u8], passing: &[(String, String)]) -> Option<ShellState> {
     let mut fields = bytes.split(|byte| *byte == 0);
     let cwd = String::from_utf8(fields.next()?.to_vec()).ok()?;
     if !cwd.starts_with('/') {
@@ -165,7 +191,7 @@ fn parse_shell_state(bytes: &[u8]) -> Option<ShellState> {
     for field in fields.filter(|field| !field.is_empty()) {
         let text = String::from_utf8(field.to_vec()).ok()?;
         let (name, value) = text.split_once('=')?;
-        if !SHELL_NOISE.contains(&name) {
+        if !SHELL_NOISE.contains(&name) && !passing.iter().any(|(given, _)| given == name) {
             env.push((name.to_string(), value.to_string()));
         }
     }
@@ -216,8 +242,28 @@ pub(crate) fn tick_after(entered: u64) -> u64 {
 /// the result as a new state.
 ///
 /// If the jail cannot be built the command never runs and nothing is recorded.
+/// Holds back the signals that ask pirca to stop, until this is dropped.
+///
+/// While a command runs, the jail reads those signals and stops the command. Between the
+/// command's end and its record in the journal nobody reads them, and one that arrives
+/// then would end pirca with a command that ran and no step to show for it. So such a
+/// signal waits here. It is delivered once the step is recorded, and ends pirca then.
+struct UntilRecorded(sys::SigSet);
+
+impl UntilRecorded {
+    fn hold() -> Result<UntilRecorded> {
+        Ok(UntilRecorded(sys::block_signals(&sys::stop_signals())?))
+    }
+}
+
+impl Drop for UntilRecorded {
+    fn drop(&mut self) {
+        let _ = sys::set_signal_mask(&self.0);
+    }
+}
+
 pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
-    let StepRequest { head, program, cwd: start_dir, caller_dir, io, caller, timeout, atomic } = request;
+    let StepRequest { head, program, cwd: start_dir, caller_dir, io, caller, timeout, keep, env: passing } = request;
     let words = match &program {
         Program::Shell(line) => std::slice::from_ref(line),
         Program::Argv(argv) => argv.as_slice(),
@@ -238,7 +284,7 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     let cwd = start_dir.unwrap_or_else(|| shell_dir(&tree, at, &workspace.root, caller_dir.as_deref()));
     let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
 
-    let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir());
+    let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(&head)?);
     let mut upper = PathBuf::new();
     let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, home: &home, tmp: &tmp }, &chain, &mut |scratch| match scratch {
         Scratch::Root => {
@@ -254,6 +300,8 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
         Io::Recorded { echo } => (Stdio::Capture, Some(Recorder::create(&workspace.out_dir(), &random_name(8)?, echo)?)),
     };
     let mut env = shell.env.clone();
+    env.retain(|(name, _)| !passing.iter().any(|(given, _)| given == name));
+    env.extend(passing.iter().cloned());
     let term = match stdio {
         Stdio::Inherit => std::env::var("TERM").unwrap_or_else(|_| "dumb".into()),
         Stdio::Capture => "dumb".into(),
@@ -267,11 +315,13 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     };
     let exec = Exec { argv, env, cwd: start_in, stdio, side_channel: is_shell, timeout };
     let started_us = tick_after(entered);
+    let _signals = UntilRecorded::hold()?;
     let outcome = match (&mut recorder, caller) {
         (Some(recorder), Some(caller)) => jail::run(&spec, &exec, &mut Attended { recorder, caller }),
         (Some(recorder), None) => jail::run(&spec, &exec, recorder),
         (None, _) => jail::run(&spec, &exec, &mut NoSink),
     };
+    crash::point("step-ran", 1);
     workspace.tidy(&head);
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -285,15 +335,19 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     };
     let output = recorder.map(Recorder::finish);
 
-    let sealed = layer::seal(&upper)?;
-    let keep = !atomic || outcome.exit.succeeded();
+    // What will not be kept in any case is not read. Sealing hashes every file.
+    let sealed = match keep {
+        Keep::Never => None,
+        Keep::Always | Keep::IfSucceeded => layer::seal(&upper)?,
+    };
+    let kept = keep == Keep::Always || outcome.exit.succeeded();
     let layer = match &sealed {
-        Some(manifest) if keep => Some(workspace.adopt_layer(&upper, manifest)?),
+        Some(manifest) if kept => Some(workspace.adopt_layer(&upper, manifest)?),
         _ => None,
     };
-    let rolled_back = sealed.is_some() && !keep;
+    let rolled_back = sealed.is_some() && !kept;
 
-    let new_shell = if is_shell { parse_shell_state(&outcome.side_channel).filter(|state| *state != shell) } else { None };
+    let new_shell = if is_shell { parse_shell_state(&outcome.side_channel, &passing).filter(|state| *state != shell) } else { None };
     let ends_in = new_shell.as_ref().map_or(shell.cwd.clone(), |state| state.cwd.clone());
     let recorded = output.as_ref().map(|captured| Output { id: captured.id.clone(), stdout_bytes: captured.stdout.total, stderr_bytes: captured.stderr.total });
     let step = Step { head: head.clone(), parent, program, cwd: cwd_text.clone(), started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: recorded };
@@ -315,14 +369,17 @@ mod tests {
 
     #[test]
     fn the_shell_state_is_the_directory_then_the_exported_variables() {
-        let state = parse_shell_state(b"/r/src\0B=2\0A=x=y\0PWD=/r/src\0SHLVL=1\0_=/usr/bin/env\0").unwrap();
+        let state = parse_shell_state(b"/r/src\0B=2\0A=x=y\0PWD=/r/src\0SHLVL=1\0_=/usr/bin/env\0", &[]).unwrap();
         assert_eq!(state.cwd, "/r/src");
         assert_eq!(state.env, [("A".to_string(), "x=y".to_string()), ("B".to_string(), "2".to_string())]);
+        // A variable that was given to this one command is not something the line set.
+        let state = parse_shell_state(b"/r\0A=1\0PIRCA_LANE=2\0", &[("PIRCA_LANE".to_string(), "2".to_string())]).unwrap();
+        assert_eq!(state.env, [("A".to_string(), "1".to_string())]);
     }
 
     #[test]
     fn a_value_may_contain_newlines() {
-        let state = parse_shell_state(b"/r\0MULTI=one\ntwo\0").unwrap();
+        let state = parse_shell_state(b"/r\0MULTI=one\ntwo\0", &[]).unwrap();
         assert_eq!(state.env, [("MULTI".to_string(), "one\ntwo".to_string())]);
     }
 
@@ -354,9 +411,9 @@ mod tests {
 
     #[test]
     fn garbage_on_the_side_channel_means_no_state() {
-        assert!(parse_shell_state(b"").is_none());
-        assert!(parse_shell_state(b"relative/path\0A=1\0").is_none());
-        assert!(parse_shell_state(b"/r\0no-equals-sign\0").is_none());
-        assert!(parse_shell_state(b"/r\0A=\xff\xfe\0").is_none());
+        assert!(parse_shell_state(b"", &[]).is_none());
+        assert!(parse_shell_state(b"relative/path\0A=1\0", &[]).is_none());
+        assert!(parse_shell_state(b"/r\0no-equals-sign\0", &[]).is_none());
+        assert!(parse_shell_state(b"/r\0A=\xff\xfe\0", &[]).is_none());
     }
 }

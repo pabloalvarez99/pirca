@@ -31,7 +31,8 @@ const lastLine = (text) => text.trimEnd().split("\n").pop();
 
 const transport = new StdioClientTransport({
   command: resolve(pirca),
-  args: ["mcp", "--root", root],
+  // The machine may be busy, and a busy machine runs the lanes of a race one at a time.
+  args: ["mcp", "--root", root, "--max-load", "none"],
   env: { PIRCA_STORE: join(scratch, "store"), HOME: join(scratch, "home") },
   cwd: root,
   stderr: "ignore",
@@ -44,7 +45,7 @@ try {
 
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name);
-  check("the list of tools", names.join(" ") === "exec undo redo goto status diff log output", names.join(", "));
+  check("the list of tools", names.join(" ") === "exec race undo redo goto status diff log output", names.join(", "));
 
   const ran = await client.callTool({ name: "exec", arguments: { command: "echo second >> notes.txt; cat notes.txt" } });
   const real = readFileSync(join(root, "notes.txt"), "utf8");
@@ -60,6 +61,21 @@ try {
   const log = textOf(await client.callTool({ name: "log", arguments: {} }));
   const seconds = (Date.now() - started) / 1000;
   check("a call that is taken back", outcome.startsWith("rejected") && log.includes("interrupted by signal 2") && seconds < 60, `${outcome}; the next call was answered ${seconds.toFixed(1)} s after the first began`);
+
+  // Two lanes at once. The second is done long before the first, and the first is stopped.
+  const raced = await client.callTool({ name: "race", arguments: { commands: ["sleep 300; echo slow > how.txt", "echo fast > how.txt"], judge: "test -s how.txt" } });
+  const kept = textOf(await client.callTool({ name: "exec", arguments: { command: "cat how.txt" } }));
+  check("a race keeps the first lane that passes", !raced.isError && textOf(raced).includes("lane 2 won") && kept.startsWith("fast\n"), lastLine(textOf(raced)));
+
+  // A race is taken back as a command is, and every lane stops.
+  const racing = Date.now();
+  const halt = new AbortController();
+  const lanes = client.callTool({ name: "race", arguments: { commands: ["sleep 300", "sleep 300", "sleep 300"] } }, undefined, { signal: halt.signal });
+  setTimeout(() => halt.abort("the probe pressed stop"), 1500);
+  const ended = await lanes.then(() => "answered", (error) => `rejected: ${error?.message ?? error}`);
+  const all = textOf(await client.callTool({ name: "log", arguments: { all: true } }));
+  const stopped = all.split("\n").filter((line) => line.trimEnd().endsWith("  sleep 300") && line.includes("interrupted by signal 15")).length;
+  check("a race that is taken back", ended.startsWith("rejected") && stopped === 3 && Date.now() - racing < 60000, `${ended}; ${stopped} of 3 lanes recorded that they were stopped, ${((Date.now() - racing) / 1000).toFixed(1)} s after the race began`);
 
   const wrong = await client.callTool({ name: "goto", arguments: {} });
   check("arguments that are wrong", wrong.isError === true && textOf(wrong).includes("needs the argument `step`"), textOf(wrong).trim());

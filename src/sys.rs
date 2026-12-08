@@ -551,6 +551,11 @@ impl SigSet {
     }
 }
 
+/// The signals that ask a process to stop.
+pub fn stop_signals() -> SigSet {
+    SigSet::empty().with(SIGINT).with(SIGTERM).with(SIGHUP).with(SIGQUIT)
+}
+
 const SIG_BLOCK: c_int = 0;
 const SIG_SETMASK: c_int = 2;
 const SFD_NONBLOCK: c_int = 0o4000;
@@ -1063,7 +1068,7 @@ pub fn landlock_restrict(ruleset: BorrowedFd) -> io::Result<()> {
 /// Returns false, having done nothing, when the CPU has no such instructions. The caller then
 /// uses portable code, and both must give the same state.
 pub fn sha256_blocks(state: &mut [u32; 8], blocks: &[u8], round_constants: &[u32; 64]) -> bool {
-    debug_assert!(blocks.len() % 64 == 0);
+    debug_assert!(blocks.len().is_multiple_of(64));
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("sse4.1") && std::arch::is_x86_feature_detected!("ssse3") {
         // SAFETY: the CPU features the function is compiled for were just detected.

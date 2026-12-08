@@ -210,7 +210,7 @@ mod tests {
                 ARCH => self.arch,
                 16.. => {
                     let arg = self.args[((offset - 16) / 8) as usize];
-                    if offset % 8 == 0 {
+                    if offset.is_multiple_of(8) {
                         arg as u32
                     } else {
                         (arg >> 32) as u32

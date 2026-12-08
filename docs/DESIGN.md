@@ -76,6 +76,18 @@ undo {}
 main moved from step 1 to step 0. A commit would write nothing.
 ```
 
+An agent with two ideas tries both at once with `race`. Each line runs in a lane of its own,
+on a copy of the current state, and the first lane that passes the judge is kept:
+
+```text
+race {"commands": ["sed -i 's|sum(prices) / len(prices)|max(prices)|' calc.py",
+                   "sed -i 's|sum(prices) / len(prices)|sum(prices)|' calc.py"],
+      "judge": "python3 test_calc.py"}
+lane 2 passed. Its line exited 0 after 60ms and wrote 1 file (step 1). The judge exited 0 after 59ms (step 3).
+lane 1 was stopped. Its line exited 0 after 86ms and wrote 1 file (step 2). The judge was interrupted by signal 15 after 34ms (step 4).
+[pirca: lane 2 won after 127ms. Its line is step 1, and the workspace is there now. It changed M calc.py.]
+```
+
 A script, or an agent that only has a shell, calls the same thing from the command line. Each
 call is one step, and the next one starts in the directory the last one ended in:
 
@@ -86,12 +98,30 @@ $ pirca exec --json 'cd api && cargo test -q'
 $ pirca output 4 | less
 ```
 
-An orchestrator runs four attempts from the same state and keeps the one that passes:
+An orchestrator runs several attempts from the same state and keeps the first that passes.
+Every lane runs the same line and is told its number:
 
 ```console
-$ pirca race -n 4 --judge 'cargo test -q' -- ./agent.sh "fix the flaky test"
-lane 2 passed the judge after 1m58s and became step 3
+$ cat try.sh
+#!/bin/sh
+# Three guesses at the fix, one for each lane.
+case $PIRCA_LANE in
+  1) sed -i 's|sum(prices) / len(prices)|max(prices)|' calc.py ;;
+  2) sed -i 's|sum(prices) / len(prices)|sum(prices)|' calc.py ;;
+  3) sleep 20; sed -i 's|/ len(prices)|* 1|' calc.py ;;
+esac
+$ pirca race -n 3 --judge 'python3 test_calc.py' ./try.sh
+pirca: 3 lanes race from step 0 of main.
+pirca: lane 2 passed. Its line exited 0 after 94ms and wrote 1 file (step 1). The judge exited 0 after 282ms (step 3).
+pirca: lane 1 was stopped. Its line exited 0 after 141ms and wrote 1 file (step 2). The judge was interrupted by signal 15 after 310ms (step 4).
+pirca: lane 3 was stopped. Its line was interrupted by signal 15 after 430ms and changed nothing (step 5).
+lane 2 won after 464ms.
+main moved from step 0 to step 1. A commit would write 1 path (1 modified).
 ```
+
+In place of `./try.sh` an orchestrator puts the command that starts an agent, and each lane
+gets an agent of its own. The lanes that lost stay in the log, and `pirca goto 2` takes
+lane 1's attempt after all.
 
 ## Shape
 
@@ -169,8 +199,8 @@ other module knows where toolchains live or which paths are masked.
 
 ### Interface depth
 
-The public surface is eighteen verbs. Behind them sit the namespace setup, overlay
-semantics, a BPF assembler, journal recovery and conflict detection. A caller never orders
+The public surface is nineteen verbs. Behind them sit the namespace setup, overlay
+semantics, a BPF assembler, journal recovery, conflict detection and admission control. A caller never orders
 operations: each verb takes its own locks, folds the journal and appends its event.
 
 ## Synthesis decision
@@ -221,6 +251,15 @@ public plurality.
 - We accept that pirca cannot read a file of yours that belongs to a group other than your own
   and whose mode shuts you out, in exchange for never changing a mode. A user namespace maps
   one group. `chmod u+r` in a step is the way through.
+- We accept that every lane of a race seals its layer, the lanes that lose too, in exchange
+  for lanes that are ordinary steps. After a race each of them can be read, compared and
+  gone to.
+- We accept that the load gate takes every lane for one running process, in exchange for a
+  scheduler that needs no daemon and knows nothing about what a lane runs.
+- We accept that a second Ctrl-C does not cut short the recording of a step, in exchange for
+  never losing a command that ran. Measured on the development machine under load, recording
+  took 0.5 seconds after a command that wrote 20,000 small files and 2.4 seconds after one
+  that wrote a file of 1 GiB.
 
 ## What building it changed
 
@@ -302,9 +341,9 @@ jail showed.
 
 ### Only the root is transactional
 
-The jail's home directory and `/tmp` belong to the workspace and persist across its steps, but
-they are not versioned. Toolchain directories such as `~/.cargo` appear as overlays whose writes
-stay in the workspace. `undo` does not rewind any of them. Making them transactional would
+The jail's home directory belongs to the workspace and its `/tmp` to the head. Both persist
+across steps, but they are not versioned. Toolchain directories such as `~/.cargo` appear as
+overlays whose writes stay with the head. `undo` does not rewind any of them. Making them transactional would
 multiply the layers per step for state that is cache by nature.
 
 ### pirca reaches files through the kernel, not by changing their modes
@@ -416,8 +455,8 @@ line break, and leave no trace when it did. zsh and fish do the same.
 ### Tab completes against the jail, not the host
 
 Tab has to offer the files that the next command will see, and those are not the host's.
-Inside the jail the home directory and `/tmp` are the workspace's own, a masked path is
-hidden, and the root shows the state at the head. That state has the files that earlier steps
+Inside the jail the home directory is the workspace's own and `/tmp` is the head's, a masked
+path is hidden, and the root shows the state at the head. That state has the files that earlier steps
 created, which are not in the real directory yet, and lacks the ones they deleted, which still
 are.
 
@@ -540,7 +579,7 @@ The server speaks the four revisions of the protocol from 2024-11-05 to 2025-11-
 offers tools only. Two reference clients have talked to it, the Python SDK at version 1.30.0
 and the TypeScript SDK at 1.32.2. Both check every answer against their own schemas. The
 scripts are `probes/mcp_client.py` and `probes/mcp_client.mjs`. Measured on the development
-machine, nine of nine checks and seven of seven pass. One of them takes a running call back
+machine, ten of ten checks and nine of nine pass. One of them takes a running call back
 through an abort signal after 1.5 seconds, and the next call is answered 1.5 seconds after
 the first began.
 
@@ -563,6 +602,163 @@ A workspace's policy is fixed when it opens. pirca used to refuse any later comm
 named a policy option, even one that named exactly what the workspace had. The MCP server
 made that visible, because it passes the operator's options on every call. A request is now
 refused only when it asks for something the open workspace does not give.
+
+### A race is made of what the journal already had
+
+`race` forks one head for each lane where the racing head stands. A lane runs its line as one
+step on its own head. Then it runs the judge as a second step, and that step keeps no layer.
+What the judge wrote is dropped without being read or hashed. When a lane passes, the racing
+head moves onto that lane's first step and every lane's head is dropped. The journal records
+all of it with events it already had: `Forked`, `Stepped`, `Moved` and `Dropped`. There is no
+new event and no new file format.
+
+So the lanes that lost are ordinary steps. `pirca log --all` lists them, `pirca diff --step`
+and `pirca output` read them, and `pirca goto` takes one of them when the judge was wrong.
+One `undo` takes the whole race back.
+
+A lane's head is named after the racing head, with a dot and the lane's number, as in
+`main.2`. The check on the names people give refuses a dot. A head with a dot is therefore a
+lane, and a lane that a killed race left behind cannot be mistaken for someone's work. The
+next race on the same head drops it.
+
+The judge starts in the directory where the lane's line started, in every lane, wherever the
+line went. It runs when the line failed or ran out of time too, because the judge decides and
+the line's exit status does not. It does not run when the line was interrupted. Both see the
+lane's number in `PIRCA_LANE`, and that variable does not enter the head's shell state.
+
+### Lanes are copies of pirca itself
+
+The lanes have to run at the same time, and pirca starts no thread. Three shapes were
+weighed.
+
+One process could watch several jails at once. The loop that waits for a command handles its
+pipes, its time limit, the signals and the caller, all for one command, and it would have to
+be rewritten for many.
+
+The supervisor could start the pirca binary again for each lane, with options that only it
+uses, and read JSON from each child. That is a second interface to keep in step with the
+first.
+
+The shape that was built forks. The supervisor calls `clone3` once per lane. The lane is the
+same program on a copy of its memory, and it does what `pirca exec --head main.2` would do.
+It takes the lock on its head, builds its jail and appends its step. No thread can be
+holding a lock that the copy lacks, because there is no thread.
+
+A lane sends no result back. The supervisor holds a pidfd for each lane, and when a lane's
+process ends it reads the journal to see what the lane recorded. Two things are in no
+journal: that a lane has to wait for a slot, and that pirca could not run a lane at all. A
+lane says those through a pipe, as one line of JSON in one write of at most 4096 bytes. The
+kernel keeps a write of that size whole, so two lanes that speak at once do not run into
+each other. Only the supervisor speaks to whoever started the race.
+
+The kernel ties everything a lane holds to the lane's process. Its slot and the lock on its
+head are file locks. Its jail is a process namespace, and the kernel kills the first process
+of that namespace when the lane ends, and with it every other process in it.
+The lane also asks the kernel for SIGTERM when its parent dies, and then checks that the
+supervisor still is its parent, because the supervisor could have died before the request.
+A test kills the supervisor with SIGKILL in the middle of a race. The lanes stop, and the
+next race on the head drops their heads and runs. Another test sends SIGINT to the whole
+process group, as Ctrl-C does. Every lane records its step as interrupted and the race exits
+with status 130.
+
+The supervisor waits in one `poll` for a signal, for the caller, for the pipe and for the
+end of any lane. The first lane it sees pass wins, and lanes that ended in the same instant
+are taken in the order of their numbers. The other lanes get SIGTERM, which stops a lane's
+command as a time limit does and records the step as interrupted.
+
+The exit status is 0 when a lane won, 1 when none passed and 128 plus the signal when the
+race was stopped. When pirca could run no lane and all of them failed in the same way, the
+status is the one `pirca exec` would have given.
+
+### The scheduler is a directory of lock files
+
+Several races can run on one machine, each started by someone who knows nothing of the
+others. A limit on how much they use together needs a count that survives the processes
+that change it. With a daemon the count would live in its memory. pirca has none, so the
+kernel keeps the count.
+
+The store holds a fixed set of slot files, as many as the machine has processors unless
+`PIRCA_SLOTS` names another number. A lane that runs holds an exclusive lock on one of them.
+The kernel drops the lock when the lane's process ends, however it ends, so there is no
+count to repair after a crash.
+
+Slot 0 is given whenever it is free. One lane therefore runs whatever the load is, a race
+always goes on, and a busy machine runs lanes one after another. The other slots are given
+only while the load average is under a limit. The limit is the number of processors unless
+`--max-load` names another, and `--max-load none` removes it.
+
+The load average is an average over the last minute. It has not yet seen a lane that
+started two seconds ago. Lanes that looked at that number alone would all start on the same
+reading, and the load would pass the limit by as many lanes as were waiting. So each slot
+file records when its lane was admitted, and a recent lane counts as `exp(-age / 60 s)` of a
+running process. That is the part of it the kernel's average has not taken in yet, because
+the kernel moves the average toward the current count by `1 - exp(-5/60)` every five
+seconds. After three minutes a lane counts as nothing. Admissions are decided one at a time,
+under a lock on a file named `gate`, so each decision sees the one before it. A lane that
+may not start looks again every 250 milliseconds.
+
+Admission reads the clock and the load through one small trait, and the tests give it a
+machine they script. With one lane just started, a load of 4 under a limit of 6 and four
+lanes waiting, one more lane is admitted. The reading alone would have let all four in.
+
+Measured on the development machine, which has 16 processors and stood at a load average of
+84 from other work. Three lanes of one second each ran one after another under the default
+limits and took 3.6 seconds. With `PIRCA_SLOTS=2` and no limit on the load, four such lanes
+ran two at a time and took 2.4 seconds. With no limits, a race of 16 lanes that each run
+`true` took 462 milliseconds, the median of 15 runs of a release build. A race of one lane
+took 43 milliseconds and `pirca exec true` took 40.
+
+### A command that ran is a step, however often pirca is told to stop
+
+While a command runs, the jail reads the signals that ask pirca to stop from a descriptor,
+stops the command and returns. The step was then sealed and recorded with those signals no
+longer held back. A second signal in that window ended pirca with a command that had run and
+no step to show for it.
+
+A race makes the window easy to hit. Ctrl-C reaches every lane through the terminal's
+process group, and the supervisor, which got the same Ctrl-C, sends each lane SIGTERM as
+well. The test that presses Ctrl-C on a race of three lanes failed once on the loaded
+machine, with two steps recorded where three commands had run.
+
+`step` now holds those signals back from the moment before the jail starts until the step
+is in the journal. A signal that arrives after the command has ended waits. It is delivered
+when the step is recorded, and pirca ends by it then. In a debug build, the environment
+variable `PIRCA_TERM_AT=step-ran` makes pirca send itself SIGTERM at the point between the
+command's end and the record. The test that uses it loses the step without the hold and
+keeps it with the hold. After the change, the three tests that signal a race passed 25 times
+out of 25 at a load average of 80.
+
+### `redo` goes forward the way the head came back
+
+`redo` used to move to the newest state that follows the current one. After a race the
+newest states belong to lanes that lost and to the judge, and the head was never on any of
+them. Each head now remembers, for every state it came back through, the state it came back
+from. `redo` follows that way forward again, and where the head never came back it says
+that there is nothing to redo. The memory is not a new event. It is folded from the `Moved`
+events of the journal, when a head moves to a state behind it.
+
+### `/tmp` belongs to a head
+
+Commands used to share one `/tmp` for the whole workspace. Lanes run at the same time, and
+two lanes that write the same name there would see each other. Every head now has its own
+`/tmp`. A lane starts with an empty one, and it is removed with the lane's head. The private
+home is still one for the workspace, so that credentials and caches put there are found by
+every lane.
+
+### An agent races lines of its own
+
+On the command line every lane runs the same line and reads its number. An agent has
+several different ideas more often than one script that takes a number, so the `race` tool
+of the MCP server takes a list of lines, one for each lane. Both are the same request, a
+line for each lane and a judge. That request can only be made of lines that make a race. An
+empty line is refused, because it exits with status 0 and an empty judge would pass every
+lane.
+
+The supervisor's wait watches the client as the wait for a command does. A ping is answered
+while the lanes run. A cancellation stops every lane, each lane records its step, and the
+call gets no answer. The TypeScript SDK probe takes a race of three lanes back after 1.5
+seconds. Measured, three of three lanes recorded that they were stopped, and the next call
+was answered 1.6 seconds after the race began.
 
 ### One binary crate
 
@@ -601,7 +797,18 @@ dead code is a warning the day it dies.
   and Ctrl-C at the prompt ends the shell. The workspace stays open.
 - No agent has driven the MCP server through a product yet. Two client libraries have. Whether
   a model reads the tool descriptions the way they are meant is not verified.
-- The MCP server acts on one head. An agent cannot fork a second line of work through it.
+- The MCP server acts on one head. `race` gives an agent several attempts at once, and it
+  cannot keep two lines of work side by side.
+- A lane starts with the host's toolchain directories and an empty `/tmp`. It does not see
+  what earlier steps of the head changed in a toolchain directory, and what the winning lane
+  changed there is dropped with the lane's head. Only the root directory carries over.
+- The lanes of a race share the workspace's private home. Two lanes that write the same file
+  there see each other.
+- A lane that runs `make -j16` adds sixteen running processes, and the load gate counts it
+  as one until the load average has caught up.
+- The answer to `race` names the step of every line and of every judge and carries none of
+  their output. An agent whose lanes all failed calls `output` once for each.
+- `race` cannot be called from inside `pirca shell`.
 - A command can print a line that looks like one of pirca's own. Only the last line of an
   answer to `exec` is certain to be pirca's.
 - A command's output reaches the agent only when the command ends. The protocol has progress
@@ -614,5 +821,8 @@ dead code is a warning the day it dies.
 
 ## Next implementation step
 
-`race`. It runs several attempts from the same state, each on a head of its own, and keeps
-the one that passes a judge. It needs the scheduler with its slot files and load gate first.
+`replay` and `verify`. `verify` checks the journal's chain of hashes and every layer against
+its manifest. `replay` runs the steps of a head again from the root and compares what each
+one wrote with what the journal recorded. After them come `selftest`, which tries to break
+out of a jail on the machine at hand, the Landlock fence that the table above promises, and
+the squashing of old layers.

@@ -214,7 +214,7 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
 
     // While a command runs, signals aimed at pirca arrive through a descriptor instead of
     // interrupting it, so the step can be recorded before pirca stops.
-    let watched = sys::SigSet::empty().with(sys::SIGINT).with(sys::SIGTERM).with(sys::SIGHUP).with(sys::SIGQUIT);
+    let watched = sys::stop_signals();
     let previous_mask = sys::block_signals(&watched)?;
     let signals = sys::signal_fd(&watched)?;
     std::io::stdout().flush().ok();

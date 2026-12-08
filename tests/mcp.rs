@@ -195,7 +195,7 @@ fn the_handshake_agrees_on_a_revision_and_the_tools_describe_themselves() {
     client.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 
     let tools = client.request("tools/list", "{}");
-    assert_eq!(names(&tools), ["exec", "undo", "redo", "goto", "status", "diff", "log", "output"]);
+    assert_eq!(names(&tools), ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output"]);
     for tool in tools.get("tools").and_then(Json::as_array).unwrap() {
         let schema = tool.get("inputSchema").unwrap();
         assert_eq!(schema.get("type").and_then(Json::as_str), Some("object"), "{tool}");
@@ -365,6 +365,77 @@ fn wait_for(path: &std::path::Path, client: &Client) {
     }
 }
 
+/// The step that a lane's line made, as the answer to `race` names it.
+fn step_of(raced: &str, lane: usize) -> u64 {
+    let line = raced.lines().find(|line| line.starts_with(&format!("lane {lane} ")) && line.contains("Its line")).unwrap_or_else(|| panic!("nothing about the line of lane {lane}: {raced}"));
+    let (_, after) = line.split_once("(step ").unwrap();
+    after.split(')').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn an_agent_tries_several_lines_at_once_and_keeps_the_first_that_passes() {
+    let sandbox = Sandbox::new("mcp-race");
+    sandbox.write("notes.txt", "first\n");
+    // The test machine can be busy, and a busy machine runs one lane at a time.
+    let mut client = Client::start(&sandbox, &["--max-load", "none"]);
+    client.run("echo base > base.txt");
+
+    let raced = client.call("race", r#"{"commands":["echo wrong > answer.txt","echo right > answer.txt; echo more >> notes.txt"],"judge":"touch judged; grep -q right answer.txt"}"#);
+    assert!(!raced.failed, "{}", raced.text);
+    assert!(raced.text.contains("lane 2 passed. Its line exited 0 after ") && raced.text.contains("The judge exited 0 after "), "{}", raced.text);
+    let won = step_of(&raced.text, 2);
+    let last = raced.text.lines().last().unwrap();
+    assert!(last.starts_with("[pirca: lane 2 won after ") && last.ends_with(&format!(". Its line is step {won}, and the workspace is there now. It changed A answer.txt, M notes.txt.]")), "{last}");
+    // The workspace holds the winner's line on top of what was there, and nothing of the
+    // judge's or of the other lane's.
+    assert_eq!(client.ok("diff", r#"{"summary":true}"#), "A answer.txt  6 B\nA base.txt  5 B\nM notes.txt  11 B\n");
+    assert!(client.run("cat answer.txt").starts_with("right\n"));
+
+    // When no lane passes, nothing changes, and every lane is still there to look at.
+    let at = |status: String| status.split_once("head ").map(|(_, rest)| rest.to_string()).unwrap();
+    let before = at(client.ok("status", "{}"));
+    let none = client.call("race", r#"{"commands":["echo a > a.txt; echo from lane one","echo b > b.txt"],"judge":"echo the judge says no; false"}"#);
+    assert!(none.failed, "{}", none.text);
+    assert!(none.text.lines().last().unwrap().starts_with("[pirca: no lane passed, so the workspace stays at step "), "{}", none.text);
+    assert_eq!(at(client.ok("status", "{}")), before, "the head is where it was, and a commit would write what it would have");
+    let first = step_of(&none.text, 1);
+    assert!(client.ok("output", &format!(r#"{{"step":{first}}}"#)).starts_with("from lane one\n"));
+    assert!(client.ok("diff", &format!(r#"{{"step":{first},"summary":true}}"#)).starts_with("A a.txt"));
+    assert!(client.ok("goto", &format!(r#"{{"step":{first}}}"#)).contains(&format!("to step {first}.")));
+    let listed = client.run("LC_ALL=C ls");
+    assert!(listed.starts_with("a.txt\nanswer.txt\nbase.txt\nnotes.txt\n"), "{listed}");
+
+    // A race needs lines to run.
+    assert_eq!(client.call("race", r#"{"commands":[]}"#), Reply { text: "a race has from 1 to 256 lanes, and this one asks for 0\n".into(), failed: true });
+    assert_eq!(client.call("race", r#"{"commands":["true",""]}"#).text, "the line of lane 2 is empty\n");
+    assert_eq!(client.call("race", r#"{"commands":["true"],"judge":" "}"#).text, "the judge is an empty line, which would pass every lane. Leave the judge out to let each lane's own exit status say.\n");
+    assert_eq!(sandbox.ok(&["heads"]).lines().count(), 1, "the lanes' heads are gone");
+}
+
+#[test]
+fn a_race_that_the_client_takes_back_stops_every_lane() {
+    let sandbox = Sandbox::new("mcp-race-cancel");
+    let shared = sandbox.beside("shared");
+    fs::create_dir_all(&shared).unwrap();
+    let mut client = Client::start(&sandbox, &["--share", shared.to_str().unwrap(), "--max-load", "none"]);
+    let started = Instant::now();
+    let slow = client.ask_tool("race", &format!(r#"{{"commands":["touch {0}/running.1; sleep 300","touch {0}/running.2; sleep 300"]}}"#, shared.display()));
+    wait_for(&shared.join("running.1"), &client);
+    wait_for(&shared.join("running.2"), &client);
+
+    // The server still hears the client while the lanes run.
+    let ping = client.ask("ping", "{}");
+    assert_eq!(client.answer(ping).to_string(), format!(r#"{{"jsonrpc":"2.0","id":{ping},"result":{{}}}}"#));
+    client.send(&format!(r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{slow}}}}}"#));
+
+    // The race gets no answer. Each lane recorded how far it got, and its head is gone.
+    let log = client.ok("log", r#"{"all":true}"#);
+    assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    assert_eq!(log.matches("interrupted by signal 15").count(), 2, "{log}");
+    assert_eq!(sandbox.ok(&["heads"]).lines().count(), 1);
+    assert!(client.run("echo on").starts_with("on\n"));
+}
+
 /// A server whose commands can write for real into one directory beside the root.
 fn with_a_shared_directory(sandbox: &Sandbox) -> (Client, PathBuf) {
     let shared = sandbox.beside("shared");
@@ -486,8 +557,9 @@ fn the_agent_ends_the_workspace_only_when_the_operator_allowed_it() {
     let hello = client.request("initialize", HELLO);
     assert!(hello.get("instructions").and_then(Json::as_str).unwrap().contains("until the workspace is committed, which `commit` does"));
     let tools = client.request("tools/list", "{}");
-    assert_eq!(names(&tools)[8..], ["commit", "discard"]);
-    let commit = tools.get("tools").and_then(Json::as_array).unwrap()[8].get("annotations").unwrap().to_string();
+    let offered = names(&tools);
+    assert_eq!(offered[offered.len() - 2..], ["commit", "discard"]);
+    let commit = tools.get("tools").and_then(Json::as_array).unwrap()[offered.len() - 2].get("annotations").unwrap().to_string();
     assert!(commit.contains(r#""destructiveHint":true"#), "{commit}");
 
     client.run("echo fourth >> notes.txt");

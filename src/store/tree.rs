@@ -42,6 +42,9 @@ pub struct Tree {
     index: HashMap<StateId, usize>,
     /// Head name to the step number it points at.
     pub heads: BTreeMap<String, usize>,
+    /// For each head, the way it last came back: the state it was on, by the state behind
+    /// it that it went to. `redo` follows this way forward again.
+    trail: HashMap<String, HashMap<usize, usize>>,
 }
 
 fn corrupt(seq: u64, what: impl std::fmt::Display) -> Error {
@@ -61,6 +64,7 @@ impl Tree {
             nodes: vec![Node { id: first.hash, parent: None, step: None, at_ms: first.at_ms }],
             index: HashMap::from([(first.hash, 0)]),
             heads: BTreeMap::from([(MAIN.to_string(), 0)]),
+            trail: HashMap::new(),
         };
         for record in records {
             tree.apply(record)?;
@@ -87,7 +91,15 @@ impl Tree {
             }
             Event::Moved { head, to } => {
                 let to = self.find(to).ok_or_else(|| corrupt(seq, "the target state does not exist"))?;
-                *self.heads.get_mut(head).ok_or_else(|| corrupt(seq, format!("head {head:?} does not exist")))? = to;
+                let from = self.heads.insert(head.clone(), to).ok_or_else(|| corrupt(seq, format!("head {head:?} does not exist")))?;
+                // When the head went back, each state on the way remembers the one after it.
+                let way = self.ancestry(from);
+                if let Some(depth) = way.iter().position(|state| *state == to) {
+                    let trail = self.trail.entry(head.clone()).or_default();
+                    for pair in way[..=depth].windows(2) {
+                        trail.insert(pair[1], pair[0]);
+                    }
+                }
             }
             Event::Forked { head, at } => {
                 let at = self.find(at).ok_or_else(|| corrupt(seq, "the fork's state does not exist"))?;
@@ -99,6 +111,7 @@ impl Tree {
                 if head == MAIN || self.heads.remove(head).is_none() {
                     return Err(corrupt(seq, format!("head {head:?} cannot be dropped")));
                 }
+                self.trail.remove(head);
             }
             Event::Committing { head } => {
                 if !self.heads.contains_key(head) {
@@ -158,6 +171,13 @@ impl Tree {
 
     pub fn children(&self, node: usize) -> Vec<usize> {
         (0..self.nodes.len()).filter(|index| self.nodes[*index].parent == Some(node)).collect()
+    }
+
+    /// The state that follows `node` for a head that moves forward: the one the head last
+    /// came back from. A state can have several that follow it, and after a race most of
+    /// them are states the head never was on: the lanes that lost, and the judge's steps.
+    pub fn next(&self, head: &str, node: usize) -> Option<usize> {
+        self.trail.get(head)?.get(&node).copied()
     }
 
     pub fn is_ancestor(&self, ancestor: usize, of: usize) -> bool {
@@ -250,6 +270,36 @@ mod tests {
     }
 
     #[test]
+    fn a_head_goes_forward_the_way_it_came_back() {
+        let mut log = Log::new();
+        let a = log.step(MAIN, log.root(), Some("a"), None);
+        // Three states follow `a`, as after a race of three lanes. The head is on the second.
+        log.push(Event::Forked { head: "lane".into(), at: a });
+        log.step("lane", a, Some("one"), None);
+        let won = log.step(MAIN, a, Some("two"), None);
+        let after = log.step(MAIN, won, Some("more"), None);
+        log.push(Event::Moved { head: "lane".into(), to: a });
+        log.step("lane", a, Some("three"), None);
+        assert_eq!(log.tree().children(1), [2, 3, 5]);
+        // The head has not come back from any of them, so none follows for it.
+        assert_eq!(log.tree().next(MAIN, 1), None);
+
+        // The head goes back two states, and forward again the same way.
+        log.push(Event::Moved { head: MAIN.into(), to: a });
+        let tree = log.tree();
+        assert_eq!((tree.next(MAIN, 1), tree.next(MAIN, 3), tree.next(MAIN, 4)), (Some(3), Some(4), None));
+        // The other head has its own way. It came back from `one`.
+        assert_eq!(tree.next("lane", 1), Some(2));
+
+        // A move that is not a way back changes nothing, and a later way back replaces the earlier.
+        log.push(Event::Moved { head: MAIN.into(), to: after });
+        assert_eq!(log.tree().next(MAIN, 1), Some(3));
+        log.push(Event::Moved { head: MAIN.into(), to: log.0[3].hash });
+        log.push(Event::Moved { head: MAIN.into(), to: a });
+        assert_eq!(log.tree().next(MAIN, 1), Some(2));
+    }
+
+    #[test]
     fn heads_move_independently() {
         let mut log = Log::new();
         let a = log.step(MAIN, log.root(), Some("a"), None);
@@ -278,20 +328,29 @@ mod tests {
 
     #[test]
     fn records_that_contradict_the_tree_are_refused() {
-        let cases: Vec<(&str, Box<dyn Fn(&mut Log)>)> = vec![
-            ("unknown parent", Box::new(|log| drop(log.step(MAIN, Digest::of(b"nope"), None, None)))),
-            ("unknown head", Box::new(|log| drop(log.step("ghost", log.root(), None, None)))),
+        type Build = Box<dyn Fn(&mut Log)>;
+        let cases: Vec<(&str, Build)> = vec![
+            ("unknown parent", Box::new(|log| {
+                log.step(MAIN, Digest::of(b"nope"), None, None);
+            })),
+            ("unknown head", Box::new(|log| {
+                log.step("ghost", log.root(), None, None);
+            })),
             ("head elsewhere", Box::new(|log| {
                 let a = log.step(MAIN, log.root(), None, None);
                 log.step(MAIN, a, None, None);
                 log.step(MAIN, a, None, None);
             })),
-            ("move to unknown state", Box::new(|log| drop(log.push(Event::Moved { head: MAIN.into(), to: Digest::of(b"nope") })))),
+            ("move to unknown state", Box::new(|log| {
+                log.push(Event::Moved { head: MAIN.into(), to: Digest::of(b"nope") });
+            })),
             ("fork twice", Box::new(|log| {
                 log.push(Event::Forked { head: "x".into(), at: log.root() });
                 log.push(Event::Forked { head: "x".into(), at: log.root() });
             })),
-            ("drop main", Box::new(|log| drop(log.push(Event::Dropped { head: MAIN.into() })))),
+            ("drop main", Box::new(|log| {
+                log.push(Event::Dropped { head: MAIN.into() });
+            })),
             ("record after the end", Box::new(|log| {
                 log.push(Event::Discarded);
                 log.step(MAIN, log.root(), None, None);

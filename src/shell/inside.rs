@@ -86,9 +86,9 @@ fn creates(mount: &Mount) -> Option<&Path> {
 }
 
 impl Inside {
-    /// The jail as the commands of `state` see it.
-    pub fn at(workspace: &Workspace, tree: &Tree, state: usize) -> Result<Inside> {
-        let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir());
+    /// The jail as the commands that `head` runs at `state` see it.
+    pub fn at(workspace: &Workspace, tree: &Tree, head: &str, state: usize) -> Result<Inside> {
+        let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(head)?);
         // Only the table is wanted, so nothing is created for the views that would be written to.
         let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, home: &home, tmp: &tmp }, &[], &mut |_| Ok(PathBuf::new()))?;
         Ok(Inside { root: workspace.root.clone(), view: View::at(workspace, tree, state)?, mounts: spec.mounts })

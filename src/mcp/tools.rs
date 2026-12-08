@@ -13,7 +13,8 @@ use crate::json::Json;
 use crate::ops;
 use crate::ops::capture::{self, Channel, Lines, Reader};
 use crate::ops::diff::{self, Span};
-use crate::ops::step::{self, Caller, Io, StepRequest};
+use crate::ops::race::{self, Progress, RaceLines, RaceRequest};
+use crate::ops::step::{self, Caller, Io, Keep, StepRequest};
 use crate::show;
 use crate::store::journal::Program;
 use crate::store::Workspace;
@@ -99,6 +100,18 @@ const TOOLS: &[Tool] = &[
         ],
         effect: Effect::Runs,
         does: Does::Own(exec),
+    },
+    Tool {
+        name: "race",
+        title: "Try several lines at once",
+        about: "Try several ways of doing one thing at the same time, and keep the first that works. Each line in `commands` runs in a lane of its own, as `exec` would run it. Every lane starts from the current state, and no lane sees what another changes. When a lane's line has ended, `judge` runs in that lane, and exit status 0 says that the lane passes. The first lane that passes becomes the next step, and the other lanes are stopped. If none passes, nothing changes. What the judge itself changes is dropped. Each line and each run of the judge is a step, which `output` and `diff` can look at afterwards.",
+        args: &[
+            Arg { name: "commands", takes: Takes::Texts, required: true, about: "One line of shell for each lane. Lane 1 runs the first.", place: Place::Own },
+            Arg { name: "judge", takes: Takes::Text, required: false, about: "A line of shell that decides whether a lane passes, for example the one that runs the tests. Left out, a lane passes when its own line exits with status 0.", place: Place::Own },
+            Arg { name: "timeout_seconds", takes: Takes::Seconds, required: false, about: "Stop a lane's line after this long, and the judge after as long again. Left out, the server's own limit applies.", place: Place::Own },
+        ],
+        effect: Effect::Runs,
+        does: Does::Own(race),
     },
     Tool {
         name: "undo",
@@ -382,7 +395,8 @@ fn exec(server: &mut Server, args: &Args) -> Result<Reply> {
         io: Io::Recorded { echo: false },
         caller: Some(&mut server.wire),
         timeout: Some(limit),
-        atomic: args.switch("atomic"),
+        keep: Keep::atomic(args.switch("atomic")),
+        env: Vec::new(),
     };
     let report = step::step(&workspace, request).inspect_err(|_| {
         // An empty workspace that nobody asked for is not left behind.
@@ -432,6 +446,51 @@ fn exec(server: &mut Server, args: &Args) -> Result<Reply> {
     }
     text.push_str(&format!("[pirca: {note}]\n"));
     Ok(Reply { text, failed: !report.exit.succeeded() })
+}
+
+fn race(server: &mut Server, args: &Args) -> Result<Reply> {
+    let commands: Vec<String> = args.get("commands").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Json::as_str).map(str::to_string).collect();
+    let lanes = commands.len();
+    let lines = RaceLines::new(commands, args.text("judge").map(str::to_string))?;
+    let limit = args.get("timeout_seconds").and_then(Json::as_f64).map_or(server.options.timeout, Duration::from_secs_f64);
+    let (workspace, opened) = server.workspace_to_run_in()?;
+    let head = server.options.head.clone();
+    let request = RaceRequest { head: head.clone(), lines, timeout: Some(limit), caller_dir: Some(server.options.dir.clone()), slots: server.store.dir().join("slots"), limits: server.options.limits };
+
+    let mut text = String::new();
+    let mut tell = |progress: Progress| {
+        if !matches!(progress, Progress::Started { .. }) {
+            text.push_str(&format!("{}\n", cli::progress_line(&progress, &head, lanes)));
+        }
+    };
+    let raced = race::race(&workspace, &request, Some(&mut server.wire), &mut tell);
+    // A race in which no line ran has left nothing in a workspace that it opened itself.
+    if opened && ops::drop_unused(&workspace) {
+        eprintln!("pirca: nothing ran, so the workspace on {} was closed again.", workspace.root.display());
+    }
+    let report = raced?;
+    if let Some(signal) = report.interrupted {
+        // When it was not the client that called the race off, pirca itself was told to
+        // stop, and it does once this call is answered.
+        if server.wire.called_off() != Some(signal) {
+            server.stopped_by = Some(signal);
+        }
+    }
+
+    let note = match (report.winner, report.interrupted) {
+        (Some((lane, step)), _) => {
+            let wrote = match changed(&workspace, step) {
+                Ok(paths) if paths.is_empty() => "It changed no file.".to_string(),
+                Ok(paths) => format!("It changed {paths}."),
+                Err(error) => format!("Which paths it changed could not be told: {error}."),
+            };
+            format!("lane {lane} won after {}. Its line is step {step}, and the workspace is there now. {wrote}", show::duration(report.wall_ms))
+        }
+        (None, Some(signal)) => format!("the race was stopped by signal {signal}, so the workspace stays at step {}.", report.from),
+        (None, None) => format!("no lane passed, so the workspace stays at step {}. `output` reads what a line or the judge printed, by its step. `goto` takes a lane's step all the same.", report.from),
+    };
+    text.push_str(&format!("[pirca: {note}]\n"));
+    Ok(Reply { text, failed: report.winner.is_none() })
 }
 
 /// How many of the paths that a step changed the answer to `exec` names.
@@ -549,8 +608,8 @@ mod tests {
     #[test]
     fn the_tools_that_end_the_workspace_are_offered_only_when_allowed() {
         let names = |may_end| offered(may_end).map(|tool| tool.name).collect::<Vec<_>>();
-        assert_eq!(names(false), ["exec", "undo", "redo", "goto", "status", "diff", "log", "output"]);
-        assert_eq!(names(true), ["exec", "undo", "redo", "goto", "status", "diff", "log", "output", "commit", "discard"]);
+        assert_eq!(names(false), ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output"]);
+        assert_eq!(names(true), ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output", "commit", "discard"]);
     }
 
     #[test]

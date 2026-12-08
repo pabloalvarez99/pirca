@@ -8,12 +8,14 @@ use crate::jail;
 use crate::json::Json;
 use crate::mcp;
 use crate::ops::capture::{self, Channel};
+use crate::ops::admit::{Limits, Wait};
 use crate::ops::diff::{Counts, Paint, Span};
+use crate::ops::race::{Lane, Progress, RaceLines, RaceReport, RaceRequest, Ran, Verdict};
 use crate::ops::step::Io;
-use crate::ops::{self, commit, diff, nav, step};
+use crate::ops::{self, commit, diff, nav, race, step};
 use crate::policy;
 use crate::show;
-use crate::store::journal::Program;
+use crate::store::journal::{exit_to_json, LayerRef, Program};
 use crate::store::tree::{Status, MAIN};
 use crate::shell;
 use crate::store::{now_ms, Store, Workspace};
@@ -59,7 +61,7 @@ pub struct Within<'a> {
 
 /// Verbs that are not called from within the shell or by the MCP server. Both run a command
 /// in their own way, and neither starts a second one of itself.
-const NOT_WITHIN: &[&str] = &["run", "exec", "shell", "mcp"];
+const NOT_WITHIN: &[&str] = &["run", "exec", "race", "shell", "mcp"];
 
 struct Flag {
     name: &'static str,
@@ -88,7 +90,13 @@ const FLAGS: &[Flag] = &[
     Flag { name: "--json", value: None, about: "print the result as one JSON object on standard output, with the command's output inside it" },
     Flag { name: "--max-output", value: Some("BYTES"), about: "with --json, how much of each output stream to include (default 16384)" },
     Flag { name: "--allow-commit", value: None, about: "let the agent end the workspace itself, with the tools `commit` and `discard`" },
+    Flag { name: "--lanes", value: Some("N"), about: "how many lanes run the line at once (default 2). `-n N` says the same" },
+    Flag { name: "--judge", value: Some("LINE"), about: "a line that runs after each lane's own and says, by its exit status, whether the lane passes" },
+    Flag { name: "--max-load", value: Some("LOAD"), about: "start one more lane of a race only while the load average is under this (default: the number of processors). `none` sets no limit" },
 ];
+
+/// Short spellings of flags.
+const SHORT: &[(&str, &str)] = &[("-n", "--lanes")];
 
 const VERBS: &[Verb] = &[
     Verb {
@@ -108,6 +116,14 @@ const VERBS: &[Verb] = &[
         call: exec,
     },
     Verb {
+        name: "race",
+        synopsis: "[options] [--] LINE | COMMAND ARG...",
+        about: "Run a shell line in several lanes at once, and keep the first lane that passes",
+        flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout", "--lanes", "--judge", "--max-load", "--json"],
+        takes_command: true,
+        call: run_race,
+    },
+    Verb {
         name: "shell",
         synopsis: "[options]",
         about: "Open a prompt where every line is a step and `:undo` takes the last one back",
@@ -119,7 +135,7 @@ const VERBS: &[Verb] = &[
         name: "mcp",
         synopsis: "[options]",
         about: "Serve an agent's client over the Model Context Protocol, on standard input and output",
-        flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout", "--allow-commit"],
+        flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout", "--max-load", "--allow-commit"],
         takes_command: false,
         call: serve_agent,
     },
@@ -129,7 +145,7 @@ const VERBS: &[Verb] = &[
     Verb { name: "commit", synopsis: "[--force]", about: "Write the head's state to the real directory and end the workspace", flags: &["--head", "--force"], takes_command: false, call: commit_head },
     Verb { name: "log", synopsis: "[--all]", about: "List the steps behind the head", flags: &["--head", "--all"], takes_command: false, call: log },
     Verb { name: "undo", synopsis: "[N]", about: "Move the head back N steps (default 1)", flags: &["--head"], takes_command: false, call: undo },
-    Verb { name: "redo", synopsis: "[N]", about: "Move the head forward N steps (default 1)", flags: &["--head"], takes_command: false, call: redo },
+    Verb { name: "redo", synopsis: "[N]", about: "Bring back N steps that the head went back from (default 1)", flags: &["--head"], takes_command: false, call: redo },
     Verb { name: "goto", synopsis: "STEP", about: "Point the head at any step", flags: &["--head"], takes_command: false, call: goto },
     Verb { name: "fork", synopsis: "NAME [--at STEP]", about: "Create a second head that shares everything so far", flags: &["--head", "--at"], takes_command: false, call: fork },
     Verb { name: "heads", synopsis: "", about: "List the heads and what runs on them", flags: &[], takes_command: false, call: heads },
@@ -170,6 +186,7 @@ impl<'a> Invocation<'a> {
                 Some((name, value)) => (name, Some(value.to_string())),
                 None => (arg.as_str(), None),
             };
+            let name = SHORT.iter().find(|(short, _)| *short == name).map_or(name, |(_, long)| long);
             let flag = FLAGS.iter().find(|flag| flag.name == name && verb.flags.contains(&flag.name)).ok_or_else(|| {
                 Error::new(Kind::Usage, format!("`pirca {}` has no option {name}. See `pirca help {}`.", verb.name, verb.name))
             })?;
@@ -363,6 +380,19 @@ fn verb_help(verb: &Verb) -> String {
     if verb.flags.contains(&"--allow-commit") {
         text.push_str(&format!("\nWith --timeout, a command of the agent that names no limit of its own gets this one.\nWithout it, that limit is {} seconds.\n", mcp::DEFAULT_TIMEOUT.as_secs()));
     }
+    if verb.flags.contains(&"--judge") {
+        text.push_str(
+            "\nEvery lane starts from the head's state and runs the line with PIRCA_LANE set to its\n\
+             number, from 1. Nothing a lane does reaches another lane. The first lane that passes\n\
+             becomes the head's next step, and the others are stopped. What the judge changes is\n\
+             dropped. Without --judge, a lane passes when its line exits with status 0.\n\
+             --timeout limits the line, and the judge.\n\n\
+             The exit status is 0 when a lane won, 1 when none did, and 128 plus the signal\n\
+             when the race was stopped.\n\n\
+             Over all races on this machine, as many lanes run at once as it has processors.\n\
+             PIRCA_SLOTS sets another number. One of them runs whatever the load is.\n",
+        );
+    }
     text
 }
 
@@ -416,7 +446,8 @@ fn run(invocation: &Invocation, _: &mut String) -> Result<i32> {
         io: Io::Terminal,
         caller: None,
         timeout: invocation.timeout()?,
-        atomic: invocation.has("--atomic"),
+        keep: step::Keep::atomic(invocation.has("--atomic")),
+        env: Vec::new(),
     };
     let report = step_in(&workspace, opened, request)?;
     eprintln!("pirca: {}", step_summary(&report, &workspace.root));
@@ -433,11 +464,12 @@ fn shell_word(arg: &str) -> String {
     }
 }
 
-/// The shell line an `exec` runs. One argument is a line, taken as written. Several are a
-/// command and its arguments, and each is quoted so that the shell passes it on unchanged.
-fn shell_line(command: &[String]) -> Result<String> {
+/// The shell line an `exec` or a `race` runs. One argument is a line, taken as written.
+/// Several are a command and its arguments, and each is quoted so that the shell passes it
+/// on unchanged.
+fn shell_line(verb: &str, command: &[String]) -> Result<String> {
     match command {
-        [] => Err(Error::new(Kind::Usage, "nothing to run. Usage: pirca exec [options] LINE")),
+        [] => Err(Error::new(Kind::Usage, format!("nothing to run. Usage: pirca {verb} [options] LINE"))),
         [line] => Ok(line.clone()),
         words => Ok(words.iter().map(|word| shell_word(word)).collect::<Vec<_>>().join(" ")),
     }
@@ -448,7 +480,7 @@ const DEFAULT_MAX_OUTPUT: usize = 16 * 1024;
 fn exec(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let json = invocation.has("--json");
     let ran: Result<i32> = (|| {
-        let line = shell_line(&invocation.command)?;
+        let line = shell_line("exec", &invocation.command)?;
         let max_output = invocation.number("--max-output")?.unwrap_or(DEFAULT_MAX_OUTPUT);
         let here = here()?;
         let (workspace, opened) = workspace_for(invocation, &here)?;
@@ -460,7 +492,8 @@ fn exec(invocation: &Invocation, out: &mut String) -> Result<i32> {
             io: Io::Recorded { echo: !json },
             caller: None,
             timeout: invocation.timeout()?,
-            atomic: invocation.has("--atomic"),
+            keep: step::Keep::atomic(invocation.has("--atomic")),
+            env: Vec::new(),
         };
         let report = step_in(&workspace, opened, request)?;
         if json {
@@ -471,13 +504,16 @@ fn exec(invocation: &Invocation, out: &mut String) -> Result<i32> {
         Ok(report.exit.status())
     })();
     match ran {
-        // With --json the caller reads one object from standard output whatever happened.
-        Err(error) if json => {
-            say!(out, "{}", Json::object([("error", Json::object([("kind", error.kind.name().into()), ("message", error.message.as_str().into())]))]));
-            Ok(error.exit_code())
-        }
+        Err(error) if json => Ok(error_as_json(&error, out)),
         other => other,
     }
+}
+
+/// With --json the caller reads one object from standard output whatever happened, so an
+/// error is one too. Returns the exit status that goes with it.
+fn error_as_json(error: &Error, out: &mut String) -> i32 {
+    say!(out, "{}", Json::object([("error", Json::object([("kind", error.kind.name().into()), ("message", error.message.as_str().into())]))]));
+    error.exit_code()
 }
 
 fn open_shell(invocation: &Invocation, _: &mut String) -> Result<i32> {
@@ -497,6 +533,7 @@ fn serve_agent(invocation: &Invocation, _: &mut String) -> Result<i32> {
         head: invocation.head().to_string(),
         timeout: invocation.timeout()?.unwrap_or(mcp::DEFAULT_TIMEOUT),
         may_end: invocation.has("--allow-commit"),
+        limits: race_limits(invocation)?,
         root: invocation.value("--root").map(PathBuf::from),
         policy: invocation.policy_request()?,
         dir: here()?,
@@ -538,19 +575,167 @@ pub fn step_summary(report: &step::StepReport, root: &Path) -> String {
     format!("{}. {} is untouched.", step_outcome(report), root.display())
 }
 
+/// What a step's layer holds, in words.
+fn changed(layer: Option<&LayerRef>) -> String {
+    match layer.map(|layer| (layer.written, layer.deleted)) {
+        None => "changed nothing".to_string(),
+        Some((0, 0)) => "changed only directories".to_string(),
+        Some((written, 0)) => format!("wrote {}", show::count(written, "file", "files")),
+        Some((0, deleted)) => format!("deleted {}", show::count(deleted, "path", "paths")),
+        Some((written, deleted)) => format!("wrote {}, deleted {}", show::count(written, "file", "files"), show::count(deleted, "path", "paths")),
+    }
+}
+
 /// How a step ended and what it changed, without a full stop.
 pub fn step_outcome(report: &step::StepReport) -> String {
-    let did = match (&report.layer, report.rolled_back) {
-        (_, true) => "its changes were dropped (--atomic)".to_string(),
-        (None, false) => "changed nothing".to_string(),
-        (Some(layer), false) => match (layer.written, layer.deleted) {
-            (0, 0) => "changed only directories".to_string(),
-            (written, 0) => format!("wrote {}", show::count(written, "file", "files")),
-            (0, deleted) => format!("deleted {}", show::count(deleted, "path", "paths")),
-            (written, deleted) => format!("wrote {}, deleted {}", show::count(written, "file", "files"), show::count(deleted, "path", "paths")),
-        },
-    };
+    let did = if report.rolled_back { "its changes were dropped (--atomic)".to_string() } else { changed(report.layer.as_ref()) };
     format!("step {} {} after {}, {did}", report.number, show::exit(report.exit), show::duration(report.usage.wall_ms))
+}
+
+/// What the lanes of races may use on this machine: as many slots as it has processors,
+/// or as `PIRCA_SLOTS` says, and a load under the number of processors, or as `--max-load`
+/// says.
+fn race_limits(invocation: &Invocation) -> Result<Limits> {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let slots = match std::env::var("PIRCA_SLOTS") {
+        Ok(text) => text.parse().ok().filter(|slots| *slots >= 1).ok_or_else(|| Error::new(Kind::Usage, format!("PIRCA_SLOTS={text}: not a number of slots, which is 1 or more")))?,
+        Err(_) => processors,
+    };
+    let max_load = match invocation.value("--max-load") {
+        None => Some(processors as f64),
+        Some("none") => None,
+        Some(text) => Some(text.parse().ok().filter(|load: &f64| load.is_finite() && *load >= 0.0).ok_or_else(|| Error::new(Kind::Usage, format!("--max-load {text}: expected a load average, such as 8, or `none`")))?),
+    };
+    Ok(Limits { slots, max_load })
+}
+
+/// One line about what happened in a race of `lanes` lanes on `head`.
+pub fn progress_line(progress: &Progress, head: &str, lanes: usize) -> String {
+    match progress {
+        Progress::Started { from } => format!("{} race from step {from} of {head}.", show::count(lanes as u64, "lane", "lanes")),
+        Progress::Waits { lane, wait: Wait::Slots { slots } } => format!("lane {lane} waits. Every slot of this machine is taken, and it has {slots}. PIRCA_SLOTS sets how many."),
+        Progress::Waits { lane, wait: Wait::Load { load, limit, .. } } => {
+            format!("lane {lane} waits. The load is {load:.1}, and only one lane runs while it is {limit} or more. --max-load sets that limit.")
+        }
+        Progress::Broke { lane, why } => format!("lane {lane}: {why}"),
+        Progress::Ended(lane) => lane_line(lane),
+    }
+}
+
+/// What is said about a lane that has ended.
+pub fn lane_line(lane: &Lane) -> String {
+    let ran = |what: &str, ran: &Ran| {
+        // `show::exit` words an exit for a table. Two of them need a verb in a sentence.
+        let was = if matches!(ran.exit, jail::Exit::Signal(_) | jail::Exit::Interrupted(_)) { "was " } else { "" };
+        format!("{what} {was}{} after {}", show::exit(ran.exit), show::duration(ran.wall_ms))
+    };
+    let ended = match lane.verdict {
+        Verdict::Passed => "passed".to_string(),
+        Verdict::Failed => "failed".to_string(),
+        Verdict::Stopped if lane.attempt.is_none() => "was stopped before it ran".to_string(),
+        Verdict::Stopped => "was stopped".to_string(),
+        Verdict::Broken(_) if lane.attempt.is_none() => "could not run".to_string(),
+        Verdict::Broken(_) => "could not be judged".to_string(),
+    };
+    let mut line = format!("lane {} {ended}.", lane.number);
+    if let Some(attempt) = &lane.attempt {
+        line.push_str(&format!(" {} and {} (step {}).", ran("Its line", attempt), changed(attempt.layer.as_ref()), attempt.step));
+    }
+    if let Some(judgment) = &lane.judgment {
+        line.push_str(&format!(" {} (step {}).", ran("The judge", judgment), judgment.step));
+    }
+    line
+}
+
+/// A race as one JSON object.
+fn race_json(report: &RaceReport) -> Json {
+    let ran = |ran: &Ran| {
+        let (wrote, deleted) = ran.layer.as_ref().map_or((0, 0), |layer| (layer.written, layer.deleted));
+        Json::object([
+            ("step", Json::from(ran.step as u64)),
+            ("exit", exit_to_json(ran.exit)),
+            ("status", Json::from(ran.exit.status() as i64)),
+            ("wrote", wrote.into()),
+            ("deleted", deleted.into()),
+            ("wall_ms", ran.wall_ms.into()),
+        ])
+    };
+    let lanes: Vec<Json> = report
+        .lanes
+        .iter()
+        .map(|lane| {
+            let verdict = match lane.verdict {
+                Verdict::Passed => "passed",
+                Verdict::Failed => "failed",
+                Verdict::Stopped => "stopped",
+                Verdict::Broken(_) => "broken",
+            };
+            Json::object([
+                ("lane", Json::from(lane.number as u64)),
+                ("verdict", verdict.into()),
+                ("attempt", lane.attempt.as_ref().map_or(Json::Null, ran)),
+                ("judgment", lane.judgment.as_ref().map_or(Json::Null, ran)),
+            ])
+        })
+        .collect();
+    Json::object([
+        ("winner", report.winner.map_or(Json::Null, |(lane, _)| Json::from(lane as u64))),
+        ("step", report.winner.map_or(Json::Null, |(_, step)| Json::from(step as u64))),
+        ("from", Json::from(report.from as u64)),
+        ("stopped_by_signal", report.interrupted.map_or(Json::Null, |signal| Json::from(signal as i64))),
+        ("wall_ms", report.wall_ms.into()),
+        ("lanes", lanes.into()),
+    ])
+}
+
+fn run_race(invocation: &Invocation, out: &mut String) -> Result<i32> {
+    let json = invocation.has("--json");
+    match race_lanes(invocation, json, out) {
+        Err(error) if json => Ok(error_as_json(&error, out)),
+        other => other,
+    }
+}
+
+fn race_lanes(invocation: &Invocation, json: bool, out: &mut String) -> Result<i32> {
+    let line = shell_line("race", &invocation.command)?;
+    let lanes = invocation.number("--lanes")?.unwrap_or(2);
+    let lines = RaceLines::same(line, lanes, invocation.value("--judge").map(str::to_string))?;
+    let limits = race_limits(invocation)?;
+    let here = here()?;
+    let slots = Store::locate()?.dir().join("slots");
+    let (workspace, opened) = workspace_for(invocation, &here)?;
+    let head = invocation.head();
+    let request = RaceRequest { head: head.to_string(), lines, timeout: invocation.timeout()?, caller_dir: Some(here), slots, limits };
+
+    let mut tell = |progress: Progress| {
+        if !json {
+            eprintln!("pirca: {}", progress_line(&progress, head, lanes));
+        }
+    };
+    let raced = race::race(&workspace, &request, None, &mut tell);
+    // A race in which no line ran has left nothing in a workspace that it opened itself.
+    if opened && ops::drop_unused(&workspace) {
+        eprintln!("pirca: nothing ran, so the workspace on {} was closed again.", workspace.root.display());
+    }
+    let report = raced?;
+
+    if json {
+        say!(out, "{}", race_json(&report));
+    } else if let Some((lane, step)) = report.winner {
+        say!(out, "lane {lane} won after {}.", show::duration(report.wall_ms));
+        report_move(&workspace, head, nav::Moved { from: report.from, to: step }, out);
+    } else if let Some(signal) = report.interrupted {
+        say!(out, "the race was stopped by signal {signal}, so {head} stays at step {}.", report.from);
+    } else {
+        say!(out, "no lane passed, so {head} stays at step {}. `pirca log --all` lists what every lane did, and `pirca goto STEP` takes one of them all the same.", report.from);
+    }
+    Ok(match (&report.winner, report.interrupted, report.lanes.as_slice()) {
+        (Some(_), _, _) => 0,
+        (None, Some(signal), _) => 128 + signal,
+        // When pirca could run no lane at all, its status says why, as it does for `exec`.
+        (None, None, [Lane { verdict: Verdict::Broken(sys::WaitStatus::Exited(status)), .. }, rest @ ..]) if rest.iter().all(|lane| lane.verdict == Verdict::Broken(sys::WaitStatus::Exited(*status))) => *status,
+        (None, None, _) => 1,
+    })
 }
 
 /// How many changed paths `status` lists before it points at `diff --summary`.

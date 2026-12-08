@@ -14,6 +14,7 @@ use crate::error::{Context, Result};
 use crate::jail::Network;
 use crate::json::Json;
 use crate::ops;
+use crate::ops::admit::Limits;
 use crate::policy;
 use crate::store::{Store, Workspace};
 use std::io::IsTerminal;
@@ -39,6 +40,8 @@ pub struct Options {
     pub timeout: Duration,
     /// Whether the agent may end the workspace itself, with `commit` and `discard`.
     pub may_end: bool,
+    /// What the lanes of a race may use on this machine.
+    pub limits: Limits,
     /// The directory a new workspace covers, when the operator named one.
     pub root: Option<PathBuf>,
     /// What a new workspace lets commands reach.
@@ -135,6 +138,7 @@ impl Server {
             "Commands that `exec` runs work on a copy-on-write view of {}. They can read and change every file there, and no change reaches the real directory until {committed}. \
              Outside of it they see the operating system, read-only, and a home directory with the toolchains in it and none of the user's other files. {network}{shared} \
              Every `exec` is one step. `undo` takes steps back together with every file they changed, and `goto` moves to any step. `status` and `diff` show what a commit would write. \
+             `race` tries several lines at once, each on a copy of the current state, and keeps the first that passes a check. \
              The tools are named after the verbs of the `pirca` command line, and their answers can mention those verbs.",
             outlook.root.display()
         )
