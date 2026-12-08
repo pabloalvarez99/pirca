@@ -28,17 +28,22 @@ Constraints the design must honor:
 
 ## Usage (caller's view)
 
-A person wraps an agent that runs with every permission:
+A person wraps an agent that runs with every permission. The agent's own program needs the
+network and its key inside the jail, and the person names both:
 
 ```console
 $ cd ~/code/app
-$ pirca run -- claude --dangerously-skip-permissions -p "upgrade the lockfile and fix the tests"
+$ pirca run --net host --env ANTHROPIC_API_KEY -- \
+    claude --dangerously-skip-permissions -p "upgrade the lockfile and fix the tests"
 ...
 pirca: step 1 exited 0 after 4m12s, wrote 14 files, deleted 2 paths. /home/you/code/app is untouched.
 $ pirca status
 $ pirca diff
 $ pirca commit
 ```
+
+This first example is the sketch the design started from, and its output is invented. No
+agent's own program has run under `pirca run` yet. The open questions say what that needs.
 
 A person works in the transactional shell:
 
@@ -420,6 +425,10 @@ state belongs to the step and not to a process, so `undo` rewinds the shell with
 a fork continues with a shell of its own. The report is the last thing the wrapper does. A line
 that is killed, or that ends the shell itself with `exit`, reports nothing, and the shell stays
 as it was.
+
+The `eval` that runs the line is on the first line of the wrapper. bash numbers the lines of
+an error from the line the `eval` is on, so an error in the third line of what was given says
+"line 3".
 
 The descriptor is kept away from the line so that nothing writes to it by accident. It is no
 secret. bash holds a copy at another number while the line runs, and a line that writes a
@@ -1033,8 +1042,9 @@ refused it.
 A line that this kernel cannot give is marked `--` and never `ok`. Before Linux 6.12 the
 abstract socket is reached, and its line says so.
 
-Measured with a release build at a load average of 54, `selftest` took 137 ms at best and
-190 ms in the median of 9 runs.
+Measured with a release build at a load average of 65, `selftest` took 104 ms at best and
+124 ms in the median of 30 runs. Before the jail's root was assembled with one `pivot_root`
+those figures were 137 ms and 190 ms, at a load average of 54 over 9 runs.
 
 `selftest` tries what is on its list. A way out that nobody thought of is not on it.
 
@@ -1088,6 +1098,120 @@ The same review of what a commit writes found that `status` showed a new file wi
 setuid bit like any other file. A commit writes modes as the jail showed them, so the line
 now says `mode 4755 (setuid)`.
 
+### `pivot_root` visits every task of the machine, so the jail calls it once
+
+A step that runs `true` used about 11 ms of CPU, and almost none of it was pirca's own code.
+Timing the system calls one by one found where it went. `pivot_root` gives a new root to every
+task that had the old one, so inside that call the kernel visits every task of the machine. A
+script that makes the one call, in a namespace of its own, measured 2.7 ms of CPU on the
+development machine, which had 7,594 tasks at that moment.
+
+The jail made two. That is the sequence bubblewrap uses: pivot into a scratch tmpfs, assemble
+the root in a directory of it, and pivot again to enter it. Now the tmpfs that takes the first
+pivot is the root itself. The host's tree hangs in a work directory inside it while the view is
+assembled, and then the work directory is detached and removed. The end is what it was: the
+jail's root is the root of its mount namespace, read-only, with nothing under it and nothing
+over it. A test reads that from the inside. No path of a view may lie in the work directory,
+and a view that names one is refused.
+
+Measured with both builds in turn, 200 runs of each, at a load average of 72 with 8,218 tasks:
+
+```text
+                      CPU, least   CPU, median   wall, least   wall, median
+pirca run true
+  two pivots            11.2 ms       13.9 ms       17.8 ms        37.6 ms
+  one pivot              9.0 ms       11.4 ms       13.5 ms        31.2 ms
+pirca exec true
+  two pivots            14.1 ms       16.5 ms       20.9 ms        50.2 ms
+  one pivot             12.1 ms       14.1 ms       17.4 ms        39.4 ms
+```
+
+The cost follows the machine and not the workspace. A machine with a tenth of the tasks would
+pay a tenth for the call. That is inferred from the mechanism. It was not measured on another
+machine.
+
+The first comparison with bubblewrap came out wrong, and the reason is worth keeping. `bwrap`
+seemed to use 2 ms of CPU where pirca used 11. The script asked the kernel for the CPU time of
+the children it had waited for. bubblewrap's outer process ends without waiting for the process
+that builds the sandbox, as `strace` shows, so the script never saw that time. It now registers
+as a subreaper, inherits such processes and waits for them itself. Counted that way, 200 runs
+of each in turn at a load average of 63 with 7,941 tasks, starting `true` costs:
+
+```text
+                                         CPU, least   wall, least   wall, median
+true                                         0.5 ms        0.8 ms         4.0 ms
+unshare -Urmpf --mount-proc true             1.6 ms        2.3 ms         7.3 ms
+bwrap with /usr and /etc read-only,          8.3 ms       11.3 ms        26.0 ms
+  /proc, /dev, a tmpfs and one directory
+pirca run true                               9.4 ms       13.9 ms        32.3 ms
+pirca exec true                             11.8 ms       14.9 ms        42.6 ms
+```
+
+On this machine a whole step of pirca, with its overlay, its journal record and its sealed
+layer, costs about what bubblewrap costs to start a program. bubblewrap pivots twice, which
+`strace` shows too.
+
+### The top of the machine cannot be part of a view
+
+Before the root's assembly was changed, the edge cases of the old one were run as a baseline.
+One of them was broken. `pirca run --ro / -- cmd` put a bind of the whole machine over the view
+that was already built. The command then saw the host's `/proc` and the real home, and the
+project directory was no longer under its overlay. With `--share /` a command would have
+written to the real files while pirca reported the directory as untouched.
+
+`--ro`, `--share` and `--mask` now refuse `/` before anything opens. Every other path works as
+before. One that contains the project or the home lands under them, because mounts are placed
+in the order of their depth.
+
+### A step looks at the layers it mounts
+
+pirca does not flush layers, so a crash can lose one. Every step first looked at each layer
+behind its state to see that it was still on disk. That is one look for each step behind the
+state. `strace -c` counted the `statx` calls of `pirca exec true`: 56 with 2 steps behind it,
+658 with 602.
+
+A step now looks at the layers its mount names, and there are 128 of them at most. The older
+ones stand behind a squash. A squash holds a second name for every file of those layers, so
+the step reads nothing from them, and a crash loses the newest layers first. Every layer is
+still looked at before a squash is built, and by `status`, `diff` and `commit`, which read
+them all.
+
+A test removes a layer that stands behind a squash. The next step runs, and its command reads
+the file that layer wrote. `commit` names the lost step. Then the test removes the newest
+layer, and the next step names that one.
+
+A session of 1,000 steps that each write two small files was measured before and after, at
+load averages of 82 and 67. The least CPU time a step used, of pirca and its children:
+
+```text
+                 before     after
+steps 1-100      10.2 ms   10.5 ms
+steps 901-1000   19.4 ms   17.4 ms
+```
+
+What still grows is the read of the journal. `pirca heads` does little else, and it used
+1.2 ms of CPU with 1 step in the journal and 6.6 ms with 1,000, the least of 15 runs. The
+journal of that session is 759 KiB. With the build that pivots once, the least wall time of a
+step in the same session was 13.0 ms among the first hundred and 23.7 ms among the last.
+
+### An agent with no other tools
+
+Until here only client libraries had spoken to the MCP server. `probes/claude_code_mcp.sh`
+gives Claude Code a project whose test fails and takes away every tool except the nine that
+`pirca mcp` serves. With Claude Code 2.1.339 and Claude Haiku 5.5 the agent made two calls to
+`exec`. The first ran the test and printed both files. The second rewrote `calc.py` with a
+here-document and ran the test again, and it passed. The real `calc.py` still had the bug.
+`pirca diff` showed the fix and `pirca commit` wrote it, both typed by a person.
+
+Two things in the transcript are kept here. The agent began each line with a `cd` into the
+project, which a step does without being told. It also ended each line with `echo "EXIT=$?"`,
+so the status in pirca's last line was the status of `echo`. Step 1 reads `exited 0` although
+the test in it failed. The agent took the failure from the output and went on correctly.
+
+A second run went the same way, with two calls, the same `cd` and the same `echo` of the
+status. That is two runs of one model on a task of two steps. It shows that a model can do its work through these tools. It does not show how
+often, and no model has called `race` or `undo`.
+
 ### One binary crate
 
 The code started as a library with a thin binary. It is now a binary only. A library exports
@@ -1137,8 +1261,11 @@ dead code is a warning the day it dies.
   width can stay on screen above it.
 - On a terminal that cannot be drawn on, with `TERM=dumb`, lines are read without the editor,
   and Ctrl-C at the prompt ends the shell. The workspace stays open.
-- No agent has driven the MCP server through a product yet. Two client libraries have. Whether
-  a model reads the tool descriptions the way they are meant is not verified.
+- One agent has driven the MCP server through a product, in two sessions of two calls each.
+  Longer tasks, other models and other products have not been tried.
+- No agent's own program has run under `pirca run`. It needs the network and its credentials
+  inside the jail. The network is all or nothing, and a key file that a program renews has to
+  be shared for real, outside the transaction.
 - The MCP server acts on one head. `race` gives an agent several attempts at once, and it
   cannot keep two lines of work side by side.
 - A lane starts with the host's toolchain directories and an empty `/tmp`. It does not see
