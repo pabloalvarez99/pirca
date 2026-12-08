@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 mod cli;
+mod crash;
 mod error;
 mod hash;
 mod jail;
@@ -13,6 +14,9 @@ mod policy;
 mod show;
 mod store;
 mod sys;
+#[cfg(test)]
+mod testing;
+mod textdiff;
 
 fn main() {
     let args: Result<Vec<String>, _> = std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect();

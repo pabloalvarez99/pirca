@@ -5,9 +5,10 @@ use crate::error::{Error, Kind, Result};
 use crate::jail::{self, Exec, Exit, Sink, Stdio, Usage};
 use crate::policy::{self, Dirs, Scratch};
 use crate::store::journal::{Event, LayerRef, Output, Program, ShellState, Step};
-use crate::store::{layer, now_ms, Workspace};
+use crate::store::{layer, Workspace};
+use crate::sys;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct StepRequest {
     pub head: String,
@@ -68,11 +69,41 @@ fn parse_shell_state(bytes: &[u8]) -> Option<ShellState> {
     Some(ShellState { cwd, env })
 }
 
+/// The precise wall clock, in microseconds since the epoch.
+pub(crate) fn precise_clock_us() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_micros() as u64)
+}
+
+/// Waits until the clock the kernel stamps files with has passed `entered`, a reading of the
+/// precise clock, and returns its reading. The wait is one or two timer ticks at most, a few
+/// milliseconds.
+///
+/// `commit` compares the result with the change times of real files, and the wait is what
+/// makes that comparison exact:
+///
+/// - A file changed before `entered` was read is stamped with that moment at the latest, so
+///   its stamp is earlier than the result. The step sees that change, and it is no conflict.
+/// - A file changed after this returns is stamped with the file clock or with something
+///   later, so its stamp is the result or later. The step may not see it, and it is one.
+///
+/// The file clock runs up to a tick behind the precise one, and since Linux 6.13 a stamp can
+/// be taken from the precise clock. That is why one reading of either clock is not enough.
+pub(crate) fn tick_after(entered: u64) -> u64 {
+    loop {
+        let now = sys::file_clock_us();
+        if now > entered {
+            return now;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
 /// Runs the request's command in the jail, on top of the state its head points at, and records
 /// the result as a new state.
 ///
 /// If the jail cannot be built the command never runs and nothing is recorded.
 pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) -> Result<StepReport> {
+    let entered = precise_clock_us();
     let display = request.program.display();
     let _lock = workspace.lock_head(&request.head, &display)?;
     let tree = workspace.load()?;
@@ -106,7 +137,7 @@ pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) ->
         Program::Argv(argv) => (argv.clone(), false),
     };
     let exec = Exec { argv, env, cwd: cwd.clone(), stdio: request.stdio, side_channel: is_shell, timeout: request.timeout };
-    let started_ms = now_ms();
+    let started_us = tick_after(entered);
     let outcome = jail::run(&spec, &exec, sink);
     workspace.tidy(&request.head);
     let outcome = outcome?;
@@ -121,7 +152,7 @@ pub fn step(workspace: &Workspace, request: StepRequest, sink: &mut dyn Sink) ->
 
     let new_shell = if is_shell { parse_shell_state(&outcome.side_channel).filter(|state| *state != shell) } else { None };
     let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
-    let step = Step { head: request.head.clone(), parent, program: request.program, cwd: cwd_text, started_ms, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: request.output };
+    let step = Step { head: request.head.clone(), parent, program: request.program, cwd: cwd_text, started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: request.output };
     let (tree, ()) = workspace.transact(|tree| {
         // The head lock is held, so nothing else can have moved this head. Checking costs
         // nothing and turns a broken assumption into an error instead of a wrong journal.
@@ -149,6 +180,32 @@ mod tests {
     fn a_value_may_contain_newlines() {
         let state = parse_shell_state(b"/r\0MULTI=one\ntwo\0").unwrap();
         assert_eq!(state.env, [("MULTI".to_string(), "one\ntwo".to_string())]);
+    }
+
+    /// The change time of a file, as `commit` reads it.
+    fn stamp(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).unwrap();
+        meta.ctime() as u64 * 1_000_000 + meta.ctime_nsec() as u64 / 1000
+    }
+
+    #[test]
+    fn a_step_start_falls_between_the_files_written_before_it_and_after_it() {
+        let dir = crate::testing::TempDir::new("clock");
+        let path = dir.path().join("probe");
+        for round in 0..300 {
+            std::fs::write(&path, "before").unwrap();
+            // Looking at a file makes its next stamp a precise one on Linux 6.13 and later.
+            // That is the case that a single reading of the file clock gets wrong.
+            stamp(&path);
+            std::fs::write(&path, "just before the step").unwrap();
+            let before = stamp(&path);
+            let started = tick_after(precise_clock_us());
+            assert!(before < started, "round {round}: a file written before the step is stamped {before}, and the step started at {started}");
+            std::fs::write(&path, "after the step started").unwrap();
+            let after = stamp(&path);
+            assert!(after >= started, "round {round}: a file written after the step started is stamped {after}, before {started}");
+        }
     }
 
     #[test]

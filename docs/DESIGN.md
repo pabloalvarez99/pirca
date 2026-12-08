@@ -1,7 +1,9 @@
 # Design
 
-This document was written before the code. It records the shape that was chosen, the shapes that
-lost, and the tradeoffs that a later reader might mistake for oversights.
+The first version of this document was written before the code. It records the shape that was
+chosen, the shapes that lost, and the tradeoffs that a later reader might mistake for oversights.
+The section "What building it changed" records the decisions that only the implementation could
+force, each with the measurement or the test behind it.
 
 ## Problem
 
@@ -19,7 +21,9 @@ Constraints the design must honor:
 - Linux only, no root, no daemon, no container runtime. One binary with zero dependencies.
 - Agent agnostic. Anything that can run a command can use it: a person, a coding agent, an
   orchestrator, a CI job.
-- The real directory is never written before `commit`. A crash at any point leaves it untouched.
+- The real directory is never written before `commit`. A crash before that leaves it untouched.
+  A crash during a commit leaves it partly written, the journal says so, and running `commit`
+  again finishes the job.
 - Enforcement comes from the kernel, not from parsing the command.
 
 ## Usage (caller's view)
@@ -30,9 +34,9 @@ A person wraps an agent that runs with every permission:
 $ cd ~/code/app
 $ pirca run -- claude --dangerously-skip-permissions -p "upgrade the lockfile and fix the tests"
 ...
-pirca: step 1 exited 0 after 4m12s, 14 changed, 3 added, 2 deleted
-pirca: /home/you/code/app is untouched. Review with `pirca diff`, apply with `pirca commit`.
-$ pirca diff --stat
+pirca: step 1 exited 0 after 4m12s, wrote 14 files, deleted 2 paths. /home/you/code/app is untouched.
+$ pirca status
+$ pirca diff
 $ pirca commit
 ```
 
@@ -92,7 +96,7 @@ take the head lock
 fold the journal                     -> chain of layers from the head's state down to the root
 build the jail from the policy       -> an overlay of that chain with a fresh upper directory
 run the command inside               -> exit status, resource usage, output
-seal the upper directory             -> strip kernel bookkeeping, hash contents, name the layer
+seal the upper directory             -> strip kernel bookkeeping, hash contents, write the manifest
 append `Stepped` to the journal      -> the head now points at the new state
 release the head lock
 ```
@@ -133,6 +137,8 @@ other module knows where toolchains live or which paths are masked.
 - It does not make `/tmp` or the private home transactional. Only the root directory is.
 - It does not merge. `commit` applies one head and refuses when the real directory changed
   underneath the paths it would write.
+- It does not make a commit atomic against a crash. A commit is resumable, and each file changes
+  atomically.
 
 ### Interface depth
 
@@ -171,10 +177,102 @@ public plurality.
   prove two runs produced the same bytes.
 - We accept that `commit` closes the workspace in exchange for never having to rebase layers onto
   a changed base.
-- We accept a stat index of the root at open, a cost that grows with the number of files, in
-  exchange for detecting edits made to the real directory while a workspace is open.
+- We accept that conflict detection rests on file change times in exchange for opening a
+  workspace in constant time. An index of the root at open would cost time proportional to the
+  tree, and it would be the wrong baseline, because a step sees edits made after the open.
 - We accept a deny list in the seccomp filter in exchange for running unmodified developer
   tools. The namespaces carry the isolation and the filter removes kernel attack surface.
+
+## What building it changed
+
+### Mounts are placed by descriptor, never by path
+
+The first jail created mount points with `mkdir -p` under the new root. A review of that code
+found the hole. A command can leave a symbolic link in its private home or in `/tmp`, both of
+which persist across steps. The next step's setup would follow that link, and while the old root
+is still attached, the link can lead back to the host.
+
+Every target is now resolved with `openat2(RESOLVE_IN_ROOT)` inside the new root, and every source
+inside the host's root. Binds are `open_tree(OPEN_TREE_CLONE)` followed by `move_mount`, both on
+descriptors. New file systems are mounted on a staging directory and moved into place the same
+way. A planted link makes the step fail with a setup error. It cannot redirect a mount. This
+raised the minimum kernel to Linux 5.12.
+
+### Layers are not flushed to disk, and the journal says which records are
+
+overlayfs flushes the whole file system of the upper directory when it is unmounted. With eleven
+overlays in a jail, the init process took 2.9 seconds to exit on btrfs. The `volatile` mount
+option removes that flush.
+
+pirca then decides durability record by record. `Opened`, `Committing`, `Committed` and
+`Discarded` wait for the disk. `Stepped` does not. A power cut can therefore lose the last steps
+or tear a layer. The chain of hashes is what makes that acceptable: the journal names the digest
+of each layer's manifest, and the manifest names the hash of each file. `commit` reads every file
+it is about to write and checks it against that chain before the first byte reaches the real
+directory. A step whose layer is gone is reported with the last whole step to go back to.
+
+### A manifest per layer
+
+Sealing a layer writes one line per path: kind, mode, size and SHA-256. The digest of a layer is
+the hash of that text. The manifest is what lets `diff` and `commit` work without mounting
+anything: a view of any state is computed in user space from the manifests of its chain, by the
+same rules the kernel applies. `tests/model.rs` checks that claim against the kernel. It runs
+random file operations in the jail over several steps, with undo and redo in between, commits,
+and requires the real directory to be exactly what the jail showed.
+
+Hashing was the bottleneck of sealing. A portable SHA-256 spent about 3.8 seconds of CPU per
+gibibyte on the development machine. The SHA extensions of x86-64 and ARMv8 bring that to about
+0.58 seconds, measured as user CPU time for sealing one 1 GiB file. A test compares the two
+implementations on every length from 0 to 300 bytes and around the block boundaries.
+
+### Conflicts are judged by the kernel's own file clock
+
+`commit` must refuse to overwrite a real file that changed after the step that replaced it,
+because that step never saw the newer version. Each step records when it started, and a real
+file whose change time is at or after that moment is a conflict.
+
+The comparison has to be exact in both directions. A script that writes a file and calls pirca
+a millisecond later must not get a false conflict. An edit that lands while the command runs
+must not be missed. Two facts about Linux make that harder than it sounds. The clock that
+stamps files moves once per timer tick and runs up to a tick behind the precise clock. Since
+Linux 6.13 a file's stamp can also come from the precise clock.
+
+The first implementation compared two readings of the coarse clock. A probe wrote a file, took
+the mark, and compared. It reported a false conflict in 232 of 3,000 rounds on tmpfs and 302 of
+3,000 on btrfs, on Linux 7.2. The final rule reads the precise clock when a step begins and
+then waits until the coarse clock has passed that reading. Every earlier write is stamped before
+the mark, and every later write at or after it. The same probe reports 0 false conflicts and 0
+missed edits in 3,000 rounds on both file systems, with a mean wait of 1.6 to 2.2 milliseconds.
+A unit test repeats the check 300 times on every run.
+
+The rule depends on the file system taking its stamps from the local kernel. A network file
+system stamps files with the server's clock, and there the rule can err in either direction.
+
+### A commit is resumable, and the tests kill it to prove it
+
+`commit` records `Committing`, writes, flushes the file system, records `Committed`, and removes
+the workspace. Each file is copied beside its destination and renamed over it. If the process
+dies in between, the workspace refuses new steps and refuses `discard`, and `commit` finishes
+the work when it is run again. Writing is idempotent: it compares what is on disk with what
+should be there and does only what is missing.
+
+A debug build has named crash points. `tests/cli.rs` aborts a commit at six of them: before the
+first write, after the first removal, at the second and fifth write, after the flush, and after
+`Committed` is recorded. Each time the next run must leave the real directory equal to what the
+jail showed.
+
+### Only the root is transactional
+
+The jail's home directory and `/tmp` belong to the workspace and persist across its steps, but
+they are not versioned. Toolchain directories such as `~/.cargo` appear as overlays whose writes
+stay in the workspace. `undo` does not rewind any of them. Making them transactional would
+multiply the layers per step for state that is cache by nature.
+
+### One binary crate
+
+The code started as a library with a thin binary. It is now a binary only. A library exports
+every public item, so the compiler cannot report an unused one. With a single binary crate,
+dead code is a warning the day it dies.
 
 ## Alternatives considered
 
@@ -192,10 +290,11 @@ public plurality.
 
 ## Open questions and risks
 
-- Is hashing large build outputs at seal time acceptable, or should the digest be computed on
-  demand? To be decided with measurements.
-- overlayfs allows 500 layers. Long sessions need squashing of old layers. What should the undo
-  horizon be?
+- The mount options of one overlay must fit in a page, which allows about 440 layers. Long
+  sessions need old layers squashed into one. What should the undo horizon be?
+- A commit does not carry hard links, extended attributes or the holes of sparse files. A file
+  with two names in a layer becomes two files.
+- A step that changes the mode of the root directory itself leaves no trace in its layer.
 - Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor. pirca can detect this
   and explain it, but cannot work around it.
 - The root directory can be edited by its owner while a workspace is open. overlayfs leaves the
@@ -204,5 +303,5 @@ public plurality.
 
 ## Next implementation step
 
-Build `sys` and `jail::run` until `pirca run -- id` prints the caller's uid from inside a new
-user, mount, PID and network namespace with the home directory absent.
+`exec`, the form of `run` an agent calls: output captured and bounded, a time limit, and a JSON
+result. Then the interactive shell and the MCP server on top of it.

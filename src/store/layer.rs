@@ -18,7 +18,7 @@ use crate::error::{Context, Error, Kind as ErrorKind, Result};
 use crate::hash::{Digest, Hasher};
 use crate::sys;
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, Metadata, Permissions};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -140,12 +140,11 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-/// The SHA-256 of a file's content.
-pub fn hash_file(path: &Path, buffer: &mut [u8]) -> io::Result<Digest> {
-    let mut file = fs::File::open(path)?;
+/// The SHA-256 of everything `source` yields. `buffer` is working space of any size.
+pub fn hash(mut source: impl Read, buffer: &mut [u8]) -> io::Result<Digest> {
     let mut hasher = Hasher::new();
     loop {
-        match file.read(buffer)? {
+        match source.read(buffer)? {
             0 => return Ok(hasher.finish()),
             n => hasher.update(&buffer[..n]),
         }
@@ -183,8 +182,11 @@ pub struct Manifest {
 /// The totals the journal keeps about a layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
-    pub entries: u64,
+    /// Files, symbolic links and special files.
+    pub written: u64,
+    /// Names the layer deletes.
     pub deleted: u64,
+    /// Bytes of file content.
     pub bytes: u64,
 }
 
@@ -261,12 +263,17 @@ impl Manifest {
     }
 
     pub fn totals(&self) -> Totals {
-        let mut totals = Totals { entries: self.items.len() as u64, ..Totals::default() };
+        let mut totals = Totals::default();
         for item in &self.items {
             match item.what {
-                What::File { size, .. } => totals.bytes += size,
+                What::File { size, .. } => {
+                    totals.written += 1;
+                    totals.bytes += size;
+                }
+                What::Symlink { .. } | What::Special => totals.written += 1,
                 What::Whiteout => totals.deleted += 1,
-                _ => {}
+                // A directory in a layer is often only the way to a file that changed.
+                What::Dir { .. } => {}
             }
         }
         totals
@@ -363,7 +370,7 @@ impl Walker {
                     let content = match self.hashed.get(&entry.inode) {
                         Some(content) if entry.links > 1 => *content,
                         _ => {
-                            let content = with_access(&path, &meta, 0o400, || hash_file(&path, &mut self.buffer))?;
+                            let content = with_access(&path, &meta, 0o400, || hash(fs::File::open(&path)?, &mut self.buffer))?;
                             if entry.links > 1 {
                                 self.hashed.insert(entry.inode, content);
                             }
@@ -411,7 +418,7 @@ mod tests {
     use super::*;
 
     fn name(bytes: &[u8]) -> PathBuf {
-        PathBuf::from(OsStr::from_bytes(bytes))
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
     }
 
     #[test]
@@ -431,7 +438,7 @@ mod tests {
         assert_eq!(text.lines().count(), manifest.items.len(), "one line per path, whatever the names contain");
         assert!(text.contains("año nuevo.txt"), "readable names stay readable");
         assert_eq!(Manifest::decode(&text).unwrap(), manifest);
-        assert_eq!(manifest.totals(), Totals { entries: 7, deleted: 1, bytes: 12 });
+        assert_eq!(manifest.totals(), Totals { written: 4, deleted: 1, bytes: 12 });
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! needs, reads the journal, does its work and appends what happened. Callers never sequence
 //! those parts themselves. The command line, the shell and the MCP server all call these.
 
+pub mod commit;
+pub mod diff;
 pub mod nav;
 pub mod step;
 
@@ -84,7 +86,7 @@ pub fn require_open(tree: &Tree) -> Result<()> {
 /// Runs `decide` under the journal lock once this process holds every head, so that no command
 /// is running in the workspace and none can start. Returns the locks, which the caller keeps
 /// for as long as that must stay true.
-fn transact_alone<T>(workspace: &Workspace, why: &str, mut decide: impl FnMut(&Tree) -> Result<(Vec<Event>, T)>) -> Result<(Tree, T, Vec<HeadLock>)> {
+pub(crate) fn transact_alone<T>(workspace: &Workspace, why: &str, mut decide: impl FnMut(&Tree) -> Result<(Vec<Event>, T)>) -> Result<(Tree, T, Vec<HeadLock>)> {
     let mut held: Vec<(String, HeadLock)> = Vec::new();
     loop {
         for name in workspace.load()?.heads.keys() {

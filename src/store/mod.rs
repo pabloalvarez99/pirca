@@ -20,6 +20,7 @@
 pub mod journal;
 pub mod layer;
 pub mod tree;
+pub mod view;
 
 use crate::error::{Context, Error, Kind, Result};
 use crate::hash::Digest;
@@ -276,7 +277,7 @@ impl Workspace {
         fs::write(&path, &text).context(|| format!("writing {}", path.display()))?;
         fs::rename(upper, self.layer_dir(&id)).context(|| format!("storing layer {id}"))?;
         let totals = manifest.totals();
-        Ok(LayerRef { id, digest: Digest::of(text.as_bytes()), entries: totals.entries, deleted: totals.deleted, bytes: totals.bytes })
+        Ok(LayerRef { id, digest: Digest::of(text.as_bytes()), written: totals.written, deleted: totals.deleted, bytes: totals.bytes })
     }
 
     fn manifest_path(&self, id: &str) -> PathBuf {

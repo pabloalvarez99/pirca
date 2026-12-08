@@ -5,13 +5,15 @@
 
 use crate::error::{Error, Kind, Result};
 use crate::jail::{NoSink, Stdio};
-use crate::ops::{self, nav, step};
+use crate::ops::diff::{Counts, Paint, Span};
+use crate::ops::{self, commit, diff, nav, step};
 use crate::policy;
 use crate::show;
 use crate::store::journal::Program;
-use crate::store::tree::{Status, Tree, MAIN};
+use crate::store::tree::{Status, MAIN};
 use crate::store::{now_ms, Store, Workspace};
-use std::path::{Path, PathBuf};
+use std::io::IsTerminal;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 struct Verb {
@@ -46,6 +48,9 @@ const FLAGS: &[Flag] = &[
     Flag { name: "--atomic", value: None, about: "keep the command's changes only if it exits with status 0" },
     Flag { name: "--at", value: Some("STEP"), about: "the step to start from (default: where the head is)" },
     Flag { name: "--all", value: None, about: "show every state, not only the ones behind the head" },
+    Flag { name: "--step", value: Some("STEP"), about: "show what this one step changed, instead of everything a commit would write" },
+    Flag { name: "--summary", value: None, about: "list the changed paths without their content" },
+    Flag { name: "--force", value: None, about: "write over real files that changed after the steps that replaced them" },
 ];
 
 const VERBS: &[Verb] = &[
@@ -57,7 +62,9 @@ const VERBS: &[Verb] = &[
         takes_command: true,
         call: run,
     },
-    Verb { name: "status", synopsis: "", about: "Show the workspace that covers this directory", flags: &[], takes_command: false, call: status },
+    Verb { name: "status", synopsis: "", about: "Show the workspace that covers this directory and what a commit would write", flags: &["--head"], takes_command: false, call: status },
+    Verb { name: "diff", synopsis: "[--step STEP] [--summary] [PATH...]", about: "Show the changes as a patch", flags: &["--head", "--step", "--summary"], takes_command: false, call: show_diff },
+    Verb { name: "commit", synopsis: "[--force]", about: "Write the head's state to the real directory and end the workspace", flags: &["--head", "--force"], takes_command: false, call: commit_head },
     Verb { name: "log", synopsis: "[--all]", about: "List the steps behind the head", flags: &["--head", "--all"], takes_command: false, call: log },
     Verb { name: "undo", synopsis: "[N]", about: "Move the head back N steps (default 1)", flags: &["--head"], takes_command: false, call: undo },
     Verb { name: "redo", synopsis: "[N]", about: "Move the head forward N steps (default 1)", flags: &["--head"], takes_command: false, call: redo },
@@ -280,35 +287,113 @@ fn run(invocation: &Invocation) -> Result<i32> {
 
 /// One line that says what a step did and that the real directory is as it was.
 pub fn step_summary(report: &step::StepReport, root: &Path) -> String {
-    let changed = match (&report.layer, report.rolled_back) {
-        (Some(layer), _) if layer.deleted > 0 => format!("{} changed, {} of them deleted", show::count(layer.entries, "path", "paths"), layer.deleted),
-        (Some(layer), _) => format!("{} changed", show::count(layer.entries, "path", "paths")),
-        (None, true) => "its changes were dropped (--atomic)".to_string(),
-        (None, false) => "nothing changed".to_string(),
+    let did = match (&report.layer, report.rolled_back) {
+        (_, true) => "its changes were dropped (--atomic)".to_string(),
+        (None, false) => "changed nothing".to_string(),
+        (Some(layer), false) => match (layer.written, layer.deleted) {
+            (0, 0) => "changed only directories".to_string(),
+            (written, 0) => format!("wrote {}", show::count(written, "file", "files")),
+            (0, deleted) => format!("deleted {}", show::count(deleted, "path", "paths")),
+            (written, deleted) => format!("wrote {}, deleted {}", show::count(written, "file", "files"), show::count(deleted, "path", "paths")),
+        },
     };
-    format!("step {} {} after {}, {changed}. {} is untouched.", report.number, show::exit(report.exit), show::duration(report.usage.wall_ms), root.display())
+    format!("step {} {} after {}, {did}. {} is untouched.", report.number, show::exit(report.exit), show::duration(report.usage.wall_ms), root.display())
 }
 
-/// The total number of paths that differ from the real directory at a state, counted per layer.
-fn pending(tree: &Tree, node: usize) -> (usize, u64) {
-    let chain = tree.chain(node);
-    (chain.len(), chain.iter().map(|layer| layer.entries).sum())
-}
+/// How many changed paths `status` lists before it points at `diff --summary`.
+const STATUS_LINES: usize = 20;
 
-fn status(_: &Invocation) -> Result<i32> {
+fn status(invocation: &Invocation) -> Result<i32> {
     let workspace = current()?;
     let tree = workspace.load()?;
-    let now = now_ms();
+    let head = tree.head(invocation.head())?;
     println!("workspace  {}", workspace.root.display());
-    println!("opened     {}, {} since", show::ago(tree.nodes[0].at_ms, now), show::count(tree.nodes.len() as u64 - 1, "step", "steps"));
+    println!("opened     {}, {} since", show::ago(tree.nodes[0].at_ms, now_ms()), show::count(tree.nodes.len() as u64 - 1, "step", "steps"));
     for (name, at) in &tree.heads {
-        let (layers, paths) = pending(&tree, *at);
         let busy = workspace.head_activity(name).map(|note| format!(", running {}", note.get("doing").map(|doing| doing.to_string()).unwrap_or_default())).unwrap_or_default();
-        println!("head       {name} at step {at}, {} in {}{busy}", show::count(paths, "changed path", "changed paths"), show::count(layers as u64, "layer", "layers"));
+        println!("head       {name} at step {at}{busy}");
+    }
+    println!();
+
+    ops::require_layers(&workspace, &tree, head)?;
+    let changes = diff::changes(&workspace, &tree, Span::Since(head), &[])?;
+    let conflicts = commit::conflicts(&changes);
+    let paint = Paint { color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() };
+    let of_head = if tree.heads.len() > 1 { format!(" of {}", invocation.head()) } else { String::new() };
+    if changes.is_empty() {
+        println!("A commit{of_head} would write nothing.");
+    } else {
+        println!("A commit{of_head} would write {}:", Counts::of(&changes).describe());
+        let conflicting: Vec<&Path> = conflicts.iter().map(|change| change.path.as_path()).collect();
+        for line in diff::summary(&changes[..changes.len().min(STATUS_LINES)], paint).lines() {
+            println!("  {line}");
+        }
+        if changes.len() > STATUS_LINES {
+            println!("  and {} more. `pirca diff --summary` lists them all.", changes.len() - STATUS_LINES);
+        }
+        if !conflicting.is_empty() {
+            println!("\n{} changed in {} after the step that replaced {} had started:", show::count(conflicting.len() as u64, "path", "paths"), workspace.root.display(), if conflicting.len() == 1 { "it" } else { "them" });
+            for path in conflicting.iter().take(STATUS_LINES) {
+                println!("  {}", path.display());
+            }
+            println!("`pirca commit` will refuse to write over {}.", if conflicting.len() == 1 { "it" } else { "them" });
+        }
     }
     match &tree.status {
-        Status::Committing(head) => println!("\nA commit of head {head:?} was interrupted. Run `pirca commit` again to finish it."),
-        _ => println!("\nNothing has been written to {}.", workspace.root.display()),
+        Status::Committing(head) => println!("\nA commit of head {head:?} was interrupted. Run `pirca commit --head {head}` to finish it."),
+        _ => println!("Nothing has been written to {}.", workspace.root.display()),
+    }
+    Ok(0)
+}
+
+/// Turns the paths given on the command line into paths relative to the workspace root.
+fn under_root(root: &Path, cwd: &Path, given: &[String]) -> Result<Vec<PathBuf>> {
+    given
+        .iter()
+        .map(|text| {
+            let mut full = PathBuf::new();
+            for part in cwd.join(text).components() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        full.pop();
+                    }
+                    other => full.push(other),
+                }
+            }
+            full.strip_prefix(root).map(Path::to_path_buf).map_err(|_| Error::new(Kind::Usage, format!("{text} is outside the workspace on {}", root.display())))
+        })
+        .collect()
+}
+
+fn show_diff(invocation: &Invocation) -> Result<i32> {
+    let workspace = current()?;
+    let tree = workspace.load()?;
+    let span = match invocation.number("--step")? {
+        Some(step) if step == 0 || step >= tree.nodes.len() => return Err(Error::new(Kind::Usage, format!("there is no step {step}. Steps go from 1 to {}.", tree.nodes.len() - 1))),
+        Some(step) => Span::Step(step),
+        None => Span::Since(tree.head(invocation.head())?),
+    };
+    let (Span::Step(state) | Span::Since(state)) = span;
+    ops::require_layers(&workspace, &tree, state)?;
+    let under = under_root(&workspace.root, &here()?, &invocation.plain)?;
+    let changes = diff::changes(&workspace, &tree, span, &under)?;
+    let paint = Paint { color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() };
+    let text = if invocation.has("--summary") { diff::summary(&changes, paint) } else { diff::patch(&changes, paint)? };
+    print!("{text}");
+    Ok(0)
+}
+
+fn commit_head(invocation: &Invocation) -> Result<i32> {
+    let workspace = current()?;
+    let report = commit::commit(&workspace, invocation.head(), invocation.has("--force"))?;
+    println!("committed step {}: wrote {} to {}.", report.state, report.counts.describe(), workspace.root.display());
+    if !report.skipped.is_empty() {
+        let names: Vec<String> = report.skipped.iter().map(|path| path.display().to_string()).collect();
+        println!("not written, because a socket or a device cannot be copied: {}", names.join(", "));
+    }
+    for (name, steps) in &report.dropped {
+        println!("head {name} was dropped with {} that were not committed.", show::count(*steps as u64, "step", "steps"));
     }
     Ok(0)
 }
@@ -320,7 +405,7 @@ fn log(invocation: &Invocation) -> Result<i32> {
     let mut shown: Vec<usize> = if invocation.has("--all") { (0..tree.nodes.len()).collect() } else { tree.ancestry(head) };
     shown.sort_unstable();
     let now = now_ms();
-    println!("  step  parent  when      result                time     changed  command");
+    println!("  step  parent  when      result                time     files  command");
     for number in shown {
         let node = &tree.nodes[number];
         let heads: Vec<&str> = tree.heads.iter().filter(|(_, at)| **at == number).map(|(name, _)| name.as_str()).collect();
@@ -331,22 +416,30 @@ fn log(invocation: &Invocation) -> Result<i32> {
             Some(step) => (
                 show::exit(step.exit),
                 show::duration(step.usage.wall_ms),
-                step.layer.as_ref().map_or("-".to_string(), |layer| layer.entries.to_string()),
+                step.layer.as_ref().map_or("-".to_string(), |layer| (layer.written + layer.deleted).to_string()),
                 show::clip(&step.program.display(), 60),
             ),
         };
         let names = if heads.is_empty() { String::new() } else { format!("  [{}]", heads.join(", ")) };
-        println!("{marker} {number:>4}  {parent:>6}  {:<8}  {result:<20}  {time:>7}  {changed:>7}  {command}{names}", show::ago(node.at_ms, now));
+        println!("{marker} {number:>4}  {parent:>6}  {:<8}  {result:<20}  {time:>7}  {changed:>5}  {command}{names}", show::ago(node.at_ms, now));
     }
     Ok(0)
 }
 
-fn report_move(moved: nav::Moved, tree: &Tree) -> i32 {
+/// Says where a head went and what a commit would write from there.
+fn report_move(workspace: &Workspace, head: &str, moved: nav::Moved) -> i32 {
     if moved.from == moved.to {
-        println!("the head stays at step {}", moved.to);
-    } else {
-        let (_, paths) = pending(tree, moved.to);
-        println!("the head moved from step {} to step {} ({})", moved.from, moved.to, show::count(paths, "changed path", "changed paths"));
+        println!("{head} stays at step {}.", moved.to);
+        return 0;
+    }
+    let pending = workspace.load().and_then(|tree| diff::changes(workspace, &tree, Span::Since(moved.to), &[]));
+    match pending {
+        Ok(changes) => println!("{head} moved from step {} to step {}. A commit would write {}.", moved.from, moved.to, Counts::of(&changes).describe()),
+        // The move itself is done and recorded. Only the courtesy of counting failed.
+        Err(error) => {
+            println!("{head} moved from step {} to step {}.", moved.from, moved.to);
+            eprintln!("pirca: {error}");
+        }
     }
     0
 }
@@ -354,20 +447,20 @@ fn report_move(moved: nav::Moved, tree: &Tree) -> i32 {
 fn undo(invocation: &Invocation) -> Result<i32> {
     let workspace = current()?;
     let moved = nav::undo(&workspace, invocation.head(), invocation.count(1)?)?;
-    Ok(report_move(moved, &workspace.load()?))
+    Ok(report_move(&workspace, invocation.head(), moved))
 }
 
 fn redo(invocation: &Invocation) -> Result<i32> {
     let workspace = current()?;
     let moved = nav::redo(&workspace, invocation.head(), invocation.count(1)?)?;
-    Ok(report_move(moved, &workspace.load()?))
+    Ok(report_move(&workspace, invocation.head(), moved))
 }
 
 fn goto(invocation: &Invocation) -> Result<i32> {
     let workspace = current()?;
     let number = invocation.name("the step number")?.parse().map_err(|_| Error::new(Kind::Usage, "the step must be a number"))?;
     let moved = nav::goto(&workspace, invocation.head(), number)?;
-    Ok(report_move(moved, &workspace.load()?))
+    Ok(report_move(&workspace, invocation.head(), moved))
 }
 
 fn fork(invocation: &Invocation) -> Result<i32> {

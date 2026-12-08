@@ -1,0 +1,313 @@
+//! pirca used the way a person or an agent uses it: through its command line.
+
+mod support;
+
+use std::fs;
+use support::{text, Sandbox};
+
+/// Lists a tree with the content of its files, to compare two states of a directory.
+const LISTING: &str = "find . -mindepth 1 | LC_ALL=C sort; find . -type f -exec sha256sum {} + | LC_ALL=C sort";
+
+#[test]
+fn nothing_reaches_the_real_directory_until_commit() {
+    let sandbox = Sandbox::new("commit");
+    sandbox.write("src/main.rs", "fn main() {}\n");
+    sandbox.write("old.txt", "to be deleted\n");
+
+    let output = sandbox.step("echo 'pub fn f() {}' > src/lib.rs; echo changed >> src/main.rs; rm old.txt");
+    assert!(text(&output.stderr).contains("step 1 exited 0"), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("wrote 2 files, deleted 1 path"), "{}", text(&output.stderr));
+    assert_eq!(sandbox.read("src/main.rs"), "fn main() {}\n");
+    assert!(!sandbox.root.join("src/lib.rs").exists() && sandbox.root.join("old.txt").exists());
+
+    // A second step sees what the first one left.
+    assert_eq!(sandbox.step_ok("cat src/lib.rs; ls old.txt 2>/dev/null; true"), "pub fn f() {}\n");
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("A commit would write 3 paths (1 added, 1 modified, 1 deleted):"), "{status}");
+    assert!(status.contains("Nothing has been written"), "{status}");
+
+    let committed = sandbox.ok(&["commit"]);
+    assert!(committed.starts_with("committed step 2: wrote 3 paths (1 added, 1 modified, 1 deleted) to "), "{committed}");
+    assert_eq!(sandbox.read("src/main.rs"), "fn main() {}\nchanged\n");
+    assert_eq!(sandbox.read("src/lib.rs"), "pub fn f() {}\n");
+    assert!(!sandbox.root.join("old.txt").exists());
+    assert!(sandbox.fails(&["status"], 125).contains("no workspace is open"));
+}
+
+#[test]
+fn undo_redo_and_goto_move_the_head_through_the_states() {
+    let sandbox = Sandbox::new("undo");
+    sandbox.write("a.txt", "zero\n");
+    sandbox.step_ok("echo one > a.txt");
+    sandbox.step_ok("echo two > a.txt; echo extra > b.txt");
+    sandbox.step_ok("rm a.txt");
+
+    assert!(sandbox.ok(&["undo"]).starts_with("main moved from step 3 to step 2. A commit would write 2 paths (1 added, 1 modified)."));
+    assert_eq!(sandbox.step_ok("cat a.txt"), "two\n");
+    // The `cat` above was step 4, on top of step 2. Two steps back from it is step 1.
+    assert!(sandbox.ok(&["undo", "2"]).starts_with("main moved from step 4 to step 1."));
+    assert_eq!(sandbox.step_ok("cat a.txt; ls"), "one\na.txt\n");
+    assert!(sandbox.ok(&["goto", "3"]).contains("to step 3. A commit would write 2 paths (1 added, 1 deleted)."));
+    assert_eq!(sandbox.step_ok("ls"), "b.txt\n");
+    assert!(sandbox.ok(&["goto", "0"]).contains("A commit would write nothing."));
+    assert_eq!(sandbox.step_ok("cat a.txt"), "zero\n");
+
+    // Undo never deletes a state. The log of everything still holds all of them.
+    assert!(sandbox.fails(&["undo", "9"], 2).contains("cannot undo 9 steps"));
+    let log = sandbox.ok(&["log", "--all"]);
+    for command in ["echo one > a.txt", "rm a.txt", "cat a.txt"] {
+        assert!(log.contains(command), "{log}");
+    }
+    assert_eq!(sandbox.read("a.txt"), "zero\n");
+}
+
+#[test]
+fn redo_follows_the_newest_branch() {
+    let sandbox = Sandbox::new("redo");
+    sandbox.step_ok("echo first > f.txt");
+    sandbox.ok(&["undo"]);
+    sandbox.step_ok("echo second > f.txt");
+    sandbox.ok(&["undo"]);
+    assert!(sandbox.ok(&["redo"]).starts_with("main moved from step 0 to step 2."));
+    assert_eq!(sandbox.step_ok("cat f.txt"), "second\n");
+    assert!(sandbox.fails(&["redo", "5"], 2).contains("cannot redo 5 steps"));
+}
+
+#[test]
+fn discard_leaves_the_directory_as_it_was() {
+    let sandbox = Sandbox::new("discard");
+    sandbox.write("keep/a.txt", "a\n");
+    let before = sandbox.outside(&sandbox.root, LISTING);
+    sandbox.step_ok("rm -rf keep; mkdir new; echo x > new/x; ln -s new link");
+    assert!(sandbox.ok(&["discard"]).starts_with("discarded 1 step on "));
+    assert_eq!(sandbox.outside(&sandbox.root, LISTING), before);
+    assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"));
+    assert_eq!(fs::read_dir(sandbox.store.join("closed")).unwrap().count(), 1, "the journal of an ended workspace is kept");
+}
+
+#[test]
+fn the_exit_status_is_the_commands_unless_pirca_itself_failed() {
+    let sandbox = Sandbox::new("status");
+    assert_eq!(sandbox.step("exit 3").status.code(), Some(3));
+    assert_eq!(sandbox.step("kill -TERM $$").status.code(), Some(128 + 15));
+    assert_eq!(sandbox.pirca(&["run", "--timeout", "0.3", "--", "sleep", "30"]).status.code(), Some(124));
+    assert!(sandbox.fails(&["run", "--", "no-such-program-anywhere"], 127).contains("command not found"));
+    sandbox.write("data.txt", "not a program\n");
+    assert!(sandbox.fails(&["run", "--", "./data.txt"], 126).contains("cannot run"));
+    assert!(sandbox.fails(&["frobnicate"], 2).contains("there is no `pirca frobnicate`"));
+    assert!(sandbox.fails(&["run", "--no-such-flag", "true"], 2).contains("has no option"));
+    assert!(sandbox.fails(&["goto", "99"], 2).contains("there is no step 99"));
+}
+
+#[test]
+fn atomic_keeps_nothing_from_a_command_that_failed() {
+    let sandbox = Sandbox::new("atomic");
+    let failed = sandbox.pirca(&["run", "--root", ".", "--atomic", "--", "sh", "-c", "echo half > half.txt; exit 1"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("its changes were dropped (--atomic)"), "{}", text(&failed.stderr));
+    assert_eq!(sandbox.step_ok("ls"), "");
+    let passed = sandbox.pirca(&["run", "--atomic", "--", "sh", "-c", "echo whole > whole.txt"]);
+    assert!(text(&passed.stderr).contains("wrote 1 file"), "{}", text(&passed.stderr));
+    assert_eq!(sandbox.step_ok("ls"), "whole.txt\n");
+}
+
+#[test]
+fn a_commit_refuses_to_write_over_what_changed_outside() {
+    let sandbox = Sandbox::new("conflict");
+    sandbox.write("shared.txt", "original\n");
+    sandbox.write("mine.txt", "original\n");
+    sandbox.step_ok("echo 'from the jail' > shared.txt; echo 'from the jail' > mine.txt");
+
+    // Someone edits the real file while the workspace is open.
+    sandbox.write("shared.txt", "edited outside\n");
+
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("1 path changed in") && status.contains("`pirca commit` will refuse to write over it."), "{status}");
+    let refused = sandbox.fails(&["commit"], 125);
+    assert!(refused.contains("M shared.txt") && !refused.contains("mine.txt"), "{refused}");
+    assert!(refused.contains("Nothing was written."), "{refused}");
+    assert_eq!(sandbox.read("shared.txt"), "edited outside\n");
+    assert_eq!(sandbox.read("mine.txt"), "original\n", "a refused commit writes nothing at all");
+
+    sandbox.ok(&["commit", "--force"]);
+    assert_eq!(sandbox.read("shared.txt"), "from the jail\n");
+    assert_eq!(sandbox.read("mine.txt"), "from the jail\n");
+}
+
+#[test]
+fn a_file_changed_outside_before_the_step_that_replaces_it_is_no_conflict() {
+    let sandbox = Sandbox::new("no-conflict");
+    sandbox.write("a.txt", "original\n");
+    sandbox.step_ok("echo unrelated > b.txt");
+    for round in 0..10 {
+        // The step that follows sees this edit, so the workspace is not behind.
+        sandbox.write("a.txt", &format!("edited outside, round {round}\n"));
+        sandbox.step_ok("echo 'and the jail adds a line' >> a.txt");
+        let status = sandbox.ok(&["status"]);
+        assert!(!status.contains("will refuse"), "round {round}: {status}");
+        sandbox.ok(&["undo"]);
+    }
+    sandbox.ok(&["redo"]);
+    sandbox.ok(&["commit"]);
+    assert_eq!(sandbox.read("a.txt"), "edited outside, round 9\nand the jail adds a line\n");
+}
+
+#[test]
+fn an_interrupted_commit_finishes_when_it_is_run_again() {
+    for point in ["commit-started", "commit-removed", "commit-write:2", "commit-write:5", "commit-written", "commit-recorded"] {
+        let sandbox = Sandbox::new("crash");
+        sandbox.write("a.txt", "a\n");
+        sandbox.write("dir/b.txt", "b\n");
+        sandbox.write("dir/c.txt", "c\n");
+        sandbox.write("gone.txt", "gone\n");
+        sandbox.step_ok("echo A > a.txt; rm -rf dir; echo 'now a file' > dir; rm gone.txt; mkdir -p new/deep; echo n > new/deep/n.txt; echo z > z.txt");
+        let in_jail = sandbox.step_ok(LISTING);
+
+        sandbox.crash(&["commit"], point);
+        if point == "commit-recorded" {
+            // The journal already says the commit is done. The next command tidies up.
+            assert!(sandbox.fails(&["status"], 125).contains("no workspace is open"), "{point}");
+        } else {
+            let status = sandbox.ok(&["status"]);
+            assert!(status.contains("A commit of head \"main\" was interrupted"), "{point}: {status}");
+            assert!(sandbox.fails(&["run", "--", "true"], 125).contains("was interrupted"), "{point}: no step may run on a half-written directory");
+            assert!(sandbox.fails(&["discard"], 125).contains("was interrupted"), "{point}");
+            assert!(sandbox.ok(&["commit"]).starts_with("committed step 2"), "{point}");
+        }
+        assert_eq!(sandbox.outside(&sandbox.root, LISTING), in_jail, "{point}: the real directory is what the jail showed");
+        assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"), "{point}");
+    }
+}
+
+#[test]
+fn a_fork_can_be_committed_instead_of_main() {
+    let sandbox = Sandbox::new("fork");
+    sandbox.step_ok("echo shared > shared.txt");
+    assert!(sandbox.ok(&["fork", "lane"]).starts_with("head lane created at step 1."));
+    sandbox.step_ok("echo main > main.txt");
+    sandbox.step_ok("echo more >> main.txt");
+    let on_lane = sandbox.pirca(&["run", "--head", "lane", "--", "sh", "-c", "echo lane > lane.txt; ls"]);
+    assert_eq!(text(&on_lane.stdout), "lane.txt\nshared.txt\n", "a head sees its own history only");
+
+    let heads = sandbox.ok(&["heads"]);
+    assert!(heads.contains("lane") && heads.contains("main"), "{heads}");
+    assert!(sandbox.fails(&["fork", "lane"], 2).contains("already exists"));
+    assert!(sandbox.fails(&["fork", "Not A Name"], 2).contains("head"));
+
+    let committed = sandbox.ok(&["commit", "--head", "lane"]);
+    assert!(committed.contains("head main was dropped with 2 steps that were not committed."), "{committed}");
+    assert_eq!(sandbox.read("lane.txt"), "lane\n");
+    assert!(!sandbox.root.join("main.txt").exists());
+}
+
+#[test]
+fn a_lost_layer_is_reported_with_the_step_to_go_back_to() {
+    let sandbox = Sandbox::new("lost");
+    sandbox.step_ok("echo one > one.txt");
+    sandbox.step_ok("echo two > two.txt");
+    sandbox.step_ok("echo three > three.txt");
+    let workspace = fs::read_dir(sandbox.store.join("ws")).unwrap().next().unwrap().unwrap().path();
+    let journal = fs::read_to_string(workspace.join("journal")).unwrap();
+    let second = journal.lines().nth(2).unwrap();
+    let id = second.split("\"layer\":{\"id\":\"").nth(1).unwrap().split('"').next().unwrap();
+    fs::remove_dir_all(workspace.join("layers").join(id)).unwrap();
+
+    for args in [&["run", "--", "true"][..], &["commit"], &["diff"]] {
+        let said = sandbox.fails(args, 125);
+        assert!(said.contains("the layer of step 2 is gone") && said.contains("`pirca goto 1`"), "{args:?}: {said}");
+    }
+    sandbox.ok(&["goto", "1"]);
+    assert_eq!(sandbox.step_ok("ls"), "one.txt\n");
+}
+
+#[test]
+fn a_journal_that_was_edited_is_refused() {
+    let sandbox = Sandbox::new("tamper");
+    sandbox.step_ok("exit 0");
+    sandbox.step("exit 7");
+    sandbox.step_ok("exit 0");
+    let workspace = fs::read_dir(sandbox.store.join("ws")).unwrap().next().unwrap().unwrap().path();
+    let journal = fs::read_to_string(workspace.join("journal")).unwrap();
+    assert!(journal.contains("\"code\":7"));
+    fs::write(workspace.join("journal"), journal.replace("\"code\":7", "\"code\":0")).unwrap();
+    let said = sandbox.fails(&["log"], 125);
+    assert!(said.contains("journal line 3") && said.contains("does not match its hash"), "{said}");
+}
+
+#[test]
+fn a_file_changed_in_a_layer_behind_pircas_back_stops_the_commit() {
+    let sandbox = Sandbox::new("torn");
+    sandbox.write("a.txt", "original\n");
+    sandbox.step_ok("echo 'what the step wrote' > a.txt");
+    let workspace = fs::read_dir(sandbox.store.join("ws")).unwrap().next().unwrap().unwrap().path();
+    let layer = fs::read_dir(workspace.join("layers")).unwrap().next().unwrap().unwrap().path();
+    fs::write(layer.join("a.txt"), "what a crash left here\n").unwrap();
+    let said = sandbox.fails(&["commit"], 125);
+    assert!(said.contains("a.txt is not what its step wrote") && said.contains("Nothing was written"), "{said}");
+    assert_eq!(sandbox.read("a.txt"), "original\n");
+}
+
+#[test]
+fn the_jail_shows_a_private_home_and_no_network() {
+    let sandbox = Sandbox::new("jail");
+    sandbox.write("project.txt", "visible\n");
+    let home = sandbox.home.display().to_string();
+    assert_eq!(fs::read_to_string(sandbox.home.join("secret.txt")).unwrap(), "a secret of the host\n");
+
+    let seen = sandbox.step_ok(
+        r#"echo "home=$HOME"
+           cat "$HOME/secret.txt" 2>/dev/null && echo "LEAK: the host's home is readable"
+           echo "interfaces=$(ls /sys/class/net | tr '\n' ' ')"
+           echo "processes=$(ls /proc | grep -c '^[0-9]')"
+           echo "user=$(id -u)"
+           touch /usr/pirca-probe 2>/dev/null && echo "LEAK: /usr is writable"
+           touch /etc/pirca-probe 2>/dev/null && echo "LEAK: /etc is writable"
+           echo scratch > "$HOME/scratch.txt" && echo "home is writable"
+           cat project.txt"#,
+    );
+    assert!(!seen.contains("LEAK"), "{seen}");
+    assert!(seen.contains(&format!("home={home}\n")), "{seen}");
+    assert!(seen.contains("interfaces=lo \n"), "{seen}");
+    assert!(seen.contains("home is writable\nvisible\n"), "{seen}");
+    let processes: u32 = seen.lines().find_map(|line| line.strip_prefix("processes=")).unwrap().parse().unwrap();
+    assert!(processes <= 6, "the jail sees {processes} processes, so it sees the host's");
+    assert!(!sandbox.home.join("scratch.txt").exists(), "what a command writes in its home stays in the workspace");
+    // The private home lasts as long as the workspace does.
+    assert_eq!(sandbox.step_ok(r#"cat "$HOME/scratch.txt""#), "scratch\n");
+}
+
+#[test]
+fn a_workspace_cannot_be_opened_inside_another() {
+    let sandbox = Sandbox::new("nested");
+    sandbox.write("sub/file.txt", "x\n");
+    sandbox.step_ok("true");
+    let inner = std::process::Command::new(env!("CARGO_BIN_EXE_pirca"))
+        .args(["run", "--root", ".", "--", "true"])
+        .current_dir(sandbox.root.join("sub"))
+        .env("PIRCA_STORE", &sandbox.store)
+        .env("HOME", &sandbox.home)
+        .output()
+        .unwrap();
+    assert_eq!(inner.status.code(), Some(125));
+    assert!(text(&inner.stderr).contains("workspaces cannot be nested"), "{}", text(&inner.stderr));
+}
+
+#[test]
+fn diff_shows_one_step_or_everything_and_can_be_narrowed_to_a_path() {
+    let sandbox = Sandbox::new("diff");
+    sandbox.write("src/a.rs", "one\ntwo\nthree\n");
+    sandbox.write("docs/b.md", "doc\n");
+    sandbox.step_ok("sed -i s/two/TWO/ src/a.rs");
+    sandbox.step_ok("echo more >> docs/b.md; echo new > src/c.rs");
+
+    let everything = sandbox.ok(&["diff", "--summary"]);
+    assert_eq!(everything.lines().map(|line| &line[..line.find("  ").unwrap()]).collect::<Vec<_>>(), ["M docs/b.md", "M src/a.rs", "A src/c.rs"]);
+    let first = sandbox.ok(&["diff", "--step", "1"]);
+    assert!(first.contains("-two\n+TWO\n") && !first.contains("docs/b.md"), "{first}");
+    let second = sandbox.ok(&["diff", "--step", "2", "--summary"]);
+    assert!(second.contains("M docs/b.md") && second.contains("A src/c.rs") && !second.contains("src/a.rs"), "{second}");
+    let narrowed = sandbox.ok(&["diff", "--summary", "src"]);
+    assert!(!narrowed.contains("docs") && narrowed.contains("src/a.rs") && narrowed.contains("src/c.rs"), "{narrowed}");
+    assert!(sandbox.fails(&["diff", "--step", "9"], 2).contains("there is no step 9"));
+    assert!(sandbox.fails(&["diff", "../outside"], 2).contains("is outside the workspace"));
+}

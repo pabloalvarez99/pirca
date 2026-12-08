@@ -196,10 +196,10 @@ mod tests {
                 parent,
                 program: Program::Shell("x".into()),
                 cwd: "/r".into(),
-                started_ms: self.0.len() as u64,
+                started_us: self.0.len() as u64,
                 exit: Exit::Code(0),
                 usage: Usage::default(),
-                layer: layer.map(|id| LayerRef { id: id.into(), digest: Digest::of(id.as_bytes()), entries: 1, deleted: 0, bytes: 0 }),
+                layer: layer.map(|id| LayerRef { id: id.into(), digest: Digest::of(id.as_bytes()), written: 1, deleted: 0, bytes: 0 }),
                 shell: shell_cwd.map(|cwd| ShellState { cwd: cwd.into(), env: vec![] }),
                 output: None,
             }))

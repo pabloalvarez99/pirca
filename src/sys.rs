@@ -48,11 +48,13 @@ extern "C" {
     fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int;
     fn symlinkat(points_to: *const c_char, dirfd: c_int, path: *const c_char) -> c_int;
+    fn syncfs(fd: c_int) -> c_int;
     fn lgetxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize) -> isize;
     fn lsetxattr(path: *const c_char, name: *const c_char, value: *const c_void, size: usize, flags: c_int) -> c_int;
     fn lremovexattr(path: *const c_char, name: *const c_char) -> c_int;
     fn llistxattr(path: *const c_char, list: *mut c_char, size: usize) -> isize;
     fn utimensat(dirfd: c_int, path: *const c_char, times: *const Timespec, flags: c_int) -> c_int;
+    fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
     fn tcgetattr(fd: c_int, termios: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, actions: c_int, termios: *const Termios) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -732,6 +734,21 @@ pub fn make_whiteout(path: &Path) -> io::Result<()> {
     cvt(unsafe { mknod(path.as_ptr(), S_IFCHR, 0) }).map(drop)
 }
 
+/// Creates a named pipe.
+pub fn make_pipe(path: &Path, mode: u32) -> io::Result<()> {
+    const S_IFIFO: c_uint = 0o010000;
+    let path = cstr(path)?;
+    // SAFETY: the pointer is a NUL-terminated string that outlives the call.
+    cvt(unsafe { mknod(path.as_ptr(), S_IFIFO | mode, 0) }).map(drop)
+}
+
+/// Asks the kernel to write everything it holds for the file system `file` is on to disk, and
+/// waits until it has.
+pub fn sync_filesystem(file: &File) -> io::Result<()> {
+    // SAFETY: the descriptor is open for the duration of the call.
+    cvt(unsafe { syncfs(file.as_raw_fd()) }).map(drop)
+}
+
 /// Reads an extended attribute without following a final symlink. `None` when it is not set.
 pub fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let path = cstr(path)?;
@@ -800,6 +817,20 @@ pub fn set_mtime(path: &Path, sec: i64, nsec: i64) -> io::Result<()> {
     let times = [Timespec { sec: 0, nsec: UTIME_OMIT }, Timespec { sec, nsec }];
     // SAFETY: the path is NUL terminated and `times` is the two-element array the call expects.
     cvt(unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) }).map(drop)
+}
+
+/// The clock the kernel stamps files with, in microseconds since the epoch.
+///
+/// It moves once per timer tick, every 1 to 10 milliseconds, and runs up to a tick behind the
+/// precise clock. A file changed after a reading is stamped with that reading or a later one.
+pub fn file_clock_us() -> u64 {
+    const CLOCK_REALTIME_COARSE: c_int = 5;
+    let mut time = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: `time` is a valid place for the one timespec the call writes.
+    let read = unsafe { clock_gettime(CLOCK_REALTIME_COARSE, &mut time) };
+    // The call fails only for a clock the kernel does not have, and this one is from Linux 2.6.32.
+    assert_eq!(read, 0, "the kernel has no coarse clock");
+    time.sec.max(0) as u64 * 1_000_000 + time.nsec.max(0) as u64 / 1000
 }
 
 // ───────────────────────────── terminal and network ─────────────────────────────

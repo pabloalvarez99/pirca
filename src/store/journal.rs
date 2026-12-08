@@ -69,9 +69,10 @@ pub struct Step {
     pub parent: StateId,
     pub program: Program,
     pub cwd: String,
-    /// When the command started, in milliseconds since the epoch. `commit` treats a real file
-    /// that changed after this as changed behind the step's back.
-    pub started_ms: u64,
+    /// When the command started, in microseconds since the epoch, on the clock the kernel
+    /// stamps files with. A real file stamped at or after this moment may have changed without
+    /// the command seeing it, and `commit` will not write over it.
+    pub started_us: u64,
     pub exit: Exit,
     pub usage: Usage,
     /// What the command changed. `None` when it changed nothing.
@@ -105,9 +106,9 @@ pub struct LayerRef {
     pub id: String,
     /// The hash of the layer's contents. Two layers with the same digest hold the same changes.
     pub digest: Digest,
-    /// How many paths the layer says something about.
-    pub entries: u64,
-    /// How many of those are deletions.
+    /// How many files, symbolic links and special files the layer holds.
+    pub written: u64,
+    /// How many names the layer deletes.
     pub deleted: u64,
     /// The bytes of file content the layer holds.
     pub bytes: u64,
@@ -189,7 +190,7 @@ fn event_to_json(event: &Event) -> Json {
                 Program::Argv(argv) => Json::object([("argv", strings_to_json(argv))]),
             }),
             ("cwd", step.cwd.as_str().into()),
-            ("started", step.started_ms.into()),
+            ("started_us", step.started_us.into()),
             ("exit", exit_to_json(step.exit)),
             (
                 "usage",
@@ -206,7 +207,7 @@ fn event_to_json(event: &Event) -> Json {
                     Json::object([
                         ("id", layer.id.as_str().into()),
                         ("digest", layer.digest.to_string().into()),
-                        ("entries", layer.entries.into()),
+                        ("written", layer.written.into()),
                         ("deleted", layer.deleted.into()),
                         ("bytes", layer.bytes.into()),
                     ])
@@ -339,11 +340,11 @@ fn event_from_json(value: &Json) -> Decoded<Event> {
                 parent: digest(value, "parent")?,
                 program,
                 cwd: text(value, "cwd")?,
-                started_ms: number(value, "started")?,
+                started_us: number(value, "started_us")?,
                 exit: exit_from_json(field(value, "exit")?)?,
                 usage: Usage { wall_ms: number(usage, "wall_ms")?, user_ms: number(usage, "user_ms")?, system_ms: number(usage, "system_ms")?, max_rss_kb: number(usage, "max_rss_kb")? },
                 layer: optional(field(value, "layer")?, |layer| {
-                    Ok(LayerRef { id: text(layer, "id")?, digest: digest(layer, "digest")?, entries: number(layer, "entries")?, deleted: number(layer, "deleted")?, bytes: number(layer, "bytes")? })
+                    Ok(LayerRef { id: text(layer, "id")?, digest: digest(layer, "digest")?, written: number(layer, "written")?, deleted: number(layer, "deleted")?, bytes: number(layer, "bytes")? })
                 })?,
                 shell: optional(field(value, "shell")?, |shell| Ok(ShellState { cwd: text(shell, "cwd")?, env: pairs(field(shell, "env")?)? }))?,
                 output: optional(field(value, "output")?, |output| Ok(Output { id: text(output, "id")?, stdout_bytes: number(output, "stdout_bytes")?, stderr_bytes: number(output, "stderr_bytes")? }))?,
@@ -374,13 +375,17 @@ pub fn decode(line: &str) -> Decoded<Record> {
 // ───────────────────────────── the file ─────────────────────────────
 
 /// The records of a journal, plus how many bytes of the file they cover. A crash can leave a
-/// partial last line; it is not counted and the next append overwrites it.
+/// partial last line. It is not counted, and the next append overwrites it.
 pub struct Contents {
     pub records: Vec<Record>,
     pub valid_bytes: u64,
 }
 
-/// Parses a journal and checks the chain. Only a torn final line is forgiven.
+/// Parses a journal and checks the chain.
+///
+/// Only a last line with no line ending is forgiven. That is what an append cut short by a
+/// crash leaves, on the file systems pirca has been tried on. A complete line that does not
+/// match its hash, wherever it is, means the journal is not what pirca wrote.
 pub fn parse(text: &str) -> Result<Contents> {
     let mut records: Vec<Record> = Vec::new();
     let mut valid_bytes = 0u64;
@@ -451,10 +456,10 @@ mod tests {
             parent,
             program: Program::Shell("echo \"hi\"\n\tthere, ¿qué tal?".into()),
             cwd: "/home/u/app".into(),
-            started_ms: 1_700_000_000_000,
+            started_us: 1_700_000_000_000_000,
             exit: Exit::Code(3),
             usage: Usage { wall_ms: 1200, user_ms: 30, system_ms: 12, max_rss_kb: 4096 },
-            layer: Some(LayerRef { id: "k3f9x2ab".into(), digest: Digest::of(b"layer"), entries: 4, deleted: 1, bytes: 99 }),
+            layer: Some(LayerRef { id: "k3f9x2ab".into(), digest: Digest::of(b"layer"), written: 4, deleted: 1, bytes: 99 }),
             shell: Some(ShellState { cwd: "/home/u/app/src".into(), env: vec![("A".into(), "b=c".into())] }),
             output: Some(Output { id: "o1".into(), stdout_bytes: 10, stderr_bytes: 0 }),
         })
