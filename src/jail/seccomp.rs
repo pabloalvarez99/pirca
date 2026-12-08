@@ -305,8 +305,26 @@ mod tests {
 
     #[test]
     fn ordinary_calls_are_allowed() {
-        for nr in [0, 1, 2, 3, 59, 60, 231, 257, 262] {
-            assert_eq!(verdict(Call::new(nr, &[])), ALLOW, "call {nr}");
+        // Each with its number on x86-64 and on aarch64. One number means two different
+        // calls there: 60 is `exit` on the first and `quotactl` on the second.
+        const ORDINARY: &[(&str, u32, u32)] = &[
+            ("read", 0, 63),
+            ("write", 1, 64),
+            ("close", 3, 57),
+            ("mmap", 9, 222),
+            ("execve", 59, 221),
+            ("exit", 60, 93),
+            ("exit_group", 231, 94),
+            ("openat", 257, 56),
+            ("newfstatat", 262, 79),
+        ];
+        for (name, x86_64, aarch64) in ORDINARY {
+            let number = if cfg!(target_arch = "x86_64") {
+                *x86_64
+            } else {
+                *aarch64
+            };
+            assert_eq!(verdict(Call::new(number, &[])), ALLOW, "{name}");
         }
     }
 
