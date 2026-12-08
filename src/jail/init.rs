@@ -498,7 +498,7 @@ impl Assembly {
                 let from = self
                     .host
                     .open(checked(source)?)
-                    .stage("bind", || format!("{} does not exist", source.display()))?;
+                    .stage("bind", || shown(source))?;
                 let dir = is_dir(&from).stage("bind", || shown(source))?;
                 let to = self
                     .jail
@@ -557,7 +557,7 @@ impl Assembly {
                     let from = self
                         .host
                         .open(checked(source)?)
-                        .stage("overlay", || format!("{} does not exist", source.display()))?;
+                        .stage("overlay", || shown(source))?;
                     let to = sys::open_location(&part).stage("overlay", || shown(&part))?;
                     bind(&from, &to, false, 0).stage("overlay", || shown(source))?;
                 }

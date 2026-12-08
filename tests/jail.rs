@@ -297,6 +297,59 @@ fn a_command_of_root_has_no_capabilities_either() {
     );
 }
 
+/// Root's jail has one user, root, and a user namespace gives that user no power over what
+/// belongs to others. So root's jail cannot enter a directory that another user owns and
+/// has closed, and pirca says that this is why.
+#[test]
+fn root_is_told_what_its_jail_cannot_reach() {
+    let sandbox = Sandbox::new("root-closed");
+    // With `--map-auto` this test is root over a range of other users, as real root is, and
+    // can give a directory to one of them. That takes subordinate ids, which not every
+    // machine hands out.
+    let as_root = || {
+        let mut command = std::process::Command::new("unshare");
+        command
+            .args(["--user", "--map-root-user", "--map-auto"])
+            .env("PIRCA_STORE", &sandbox.store)
+            .env("HOME", &sandbox.home)
+            .env_remove("PIRCA_FAULT");
+        command
+    };
+    if !as_root()
+        .arg("true")
+        .output()
+        .is_ok_and(|tried| tried.status.success())
+    {
+        eprintln!("not checked: `unshare --map-auto` cannot map other users here");
+        return;
+    }
+    // The directory goes back to this test's user in the end, so that it can be removed.
+    let script = r#"trap 'chown -R 0:0 "$1"' EXIT
+mkdir -p "$1/app" && echo text > "$1/app/file.txt" && chown -R 1:1 "$1" && chmod 700 "$1" || exit 99
+"$2" exec --root "$1/app" true"#;
+    let closed = sandbox.beside("closed");
+    let output = as_root()
+        .args(["sh", "-c", script, "sh"])
+        .arg(&closed)
+        .arg(env!("CARGO_BIN_EXE_pirca"))
+        .output()
+        .unwrap();
+    let said = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{said}");
+    assert!(
+        said.contains(&format!(
+            "could not build the jail (overlay): {}/app: Permission denied",
+            closed.display()
+        )) && said.contains("\nRoot started pirca. The jail's one user is root,")
+            && said.ends_with("\nThe command did not run.\n"),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(closed.join("app/file.txt")).unwrap(),
+        "text\n"
+    );
+}
+
 #[test]
 fn selftest_says_so_when_the_jail_has_a_hole() {
     let mut sandbox = Sandbox::new("selftest-hole");

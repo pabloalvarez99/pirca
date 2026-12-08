@@ -580,6 +580,12 @@ fn setup_failure(line: &str) -> Error {
         "\nThe kernel lacks a system call pirca needs. It needs Linux 5.12 or later."
     } else if stage == "mountpoint" {
         "\nSomething that is not a directory is in the way. An earlier command may have left it in the jail's home or /tmp."
+    } else if errno == sys::EACCES && sys::uid() == 0 && matches!(stage, "bind" | "overlay") {
+        // The jail's user namespace maps one uid. Root's capabilities hold there over files
+        // whose owner is mapped, so over root's own and no others.
+        "\nRoot started pirca. The jail's one user is root, without root's power over what belongs to\n\
+         other users, so the jail reaches only what root owns and what everyone may use. Start pirca\n\
+         as the user who owns the files it is to work on."
     } else {
         ""
     };
