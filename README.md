@@ -1,5 +1,7 @@
 # pirca
 
+[![ci](https://github.com/pabloalvarez99/pirca/actions/workflows/ci.yml/badge.svg)](https://github.com/pabloalvarez99/pirca/actions/workflows/ci.yml)
+
 A transactional shell for AI agents.
 
 Every command runs in a jail that the Linux kernel enforces, on a copy-on-write view of one
@@ -421,6 +423,8 @@ Other figures, each with its conditions in the design document:
 
 - It is not a virtual machine. A jail shares the host's kernel, and a kernel bug that a
   command can reach is a way out. The filter narrows that and does not close it.
+- Nobody but its author has reviewed it. `selftest` tries the ways out that he thought of,
+  and one that nobody thought of is not on its list.
 - The network is all or nothing. `--net host` reaches everything the machine reaches.
 - It does not limit memory or CPU time. A step has a limit on the number of its processes
   and, when asked, on how long it runs.
