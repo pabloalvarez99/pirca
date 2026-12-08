@@ -13,11 +13,11 @@ use json::Json;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use support::Sandbox;
+use support::{signal, Sandbox, Signal};
 
 /// How long a test waits for the server before it gives up. Far more than any step here
 /// takes on a busy machine, and far less than a hang.
@@ -1088,11 +1088,7 @@ fn a_server_that_is_told_to_stop_records_the_running_step_first() {
         ),
     );
     wait_for(&shared.join("running"), &client);
-    assert!(Command::new("kill")
-        .args(["-TERM", &client.server.id().to_string()])
-        .status()
-        .unwrap()
-        .success());
+    signal(client.server.id(), Signal::Term);
 
     let stopped = reply_of(&client.answer(running));
     assert!(

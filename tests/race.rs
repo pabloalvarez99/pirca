@@ -12,9 +12,9 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
-use support::{text, Sandbox};
+use support::{signal, signal_group, text, Sandbox, Signal};
 
 /// How long a test waits for something that should take a moment.
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -101,14 +101,6 @@ fn start_race(sandbox: &Sandbox, extra: &[String], rest: &[&str]) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap()
-}
-
-fn signal(child: &Child, name: &str) {
-    assert!(Command::new("kill")
-        .args([&format!("-{name}"), &child.id().to_string()])
-        .status()
-        .unwrap()
-        .success());
 }
 
 /// The lines of `pirca log --all` whose command is `command`, as (step, result).
@@ -351,7 +343,7 @@ fn a_race_that_is_interrupted_stops_every_lane_and_moves_nothing() {
         &["touch $S/started.$PIRCA_LANE; sleep 300"],
     );
     shared.wait_for(&["started.1", "started.2"]);
-    signal(&child, "INT");
+    signal(child.id(), Signal::Int);
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(130), "{}", text(&output.stderr));
     assert_eq!(
@@ -395,11 +387,7 @@ fn ctrl_c_reaches_the_whole_race_at_once_and_it_still_ends_in_order() {
         .spawn()
         .unwrap();
     shared.wait_for(&["started.1", "started.2", "started.3"]);
-    assert!(Command::new("kill")
-        .args(["-INT", &format!("-{}", child.id())])
-        .status()
-        .unwrap()
-        .success());
+    signal_group(child.id(), Signal::Int);
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(130), "{}", text(&output.stderr));
     assert_eq!(
@@ -429,7 +417,7 @@ fn a_supervisor_that_is_killed_takes_its_lanes_along_and_the_next_race_tidies_up
     );
     shared.wait_for(&["started.1", "started.2"]);
     // The supervisor gets no chance to do anything. The kernel tells the lanes.
-    signal(&child, "KILL");
+    signal(child.id(), Signal::Kill);
     child.wait().unwrap();
     let started = Instant::now();
     loop {

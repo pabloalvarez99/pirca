@@ -10,6 +10,42 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// The signals the tests send. Linux gives them these numbers on every architecture.
+#[derive(Clone, Copy, Debug)]
+pub enum Signal {
+    Int = 2,
+    Kill = 9,
+    Term = 15,
+}
+
+extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+/// Sends a signal to one process.
+pub fn signal(pid: u32, signal: Signal) {
+    send(pid as i32, signal);
+}
+
+/// Sends a signal to every process of a group at once, as a terminal does on Ctrl-C.
+pub fn signal_group(group: u32, signal: Signal) {
+    send(-(group as i32), signal);
+}
+
+// The tests ask the kernel and not the `kill` program. The one in procps-ng 4.0.4, which
+// Ubuntu 24.04 has, takes only the first digit of a negative pid, so a signal meant for a
+// process group never reached it.
+fn send(target: i32, signal: Signal) {
+    // SAFETY: `kill` takes two integers and reads no memory of this process.
+    let sent = unsafe { kill(target, signal as i32) };
+    assert_eq!(
+        sent,
+        0,
+        "sending {signal:?} to {target}: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
 /// A directory to run pirca on, with its own store and its own home directory, removed when
 /// the test ends. Nothing a test does can reach the developer's real home or real store.
 pub struct Sandbox {
