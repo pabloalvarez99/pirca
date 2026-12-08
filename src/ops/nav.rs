@@ -15,13 +15,25 @@ pub struct Moved {
     pub to: usize,
 }
 
-fn move_head(workspace: &Workspace, head: &str, why: &str, pick: impl FnOnce(&Tree, usize) -> Result<usize>) -> Result<Moved> {
+fn move_head(
+    workspace: &Workspace,
+    head: &str,
+    why: &str,
+    pick: impl FnOnce(&Tree, usize) -> Result<usize>,
+) -> Result<Moved> {
     let _lock = workspace.lock_head(head, why)?;
     let (_, moved) = workspace.transact(|tree| {
         require_open(tree)?;
         let from = tree.head(head)?;
         let to = pick(tree, from)?;
-        let events = if to == from { Vec::new() } else { vec![Event::Moved { head: head.to_string(), to: tree.nodes[to].id }] };
+        let events = if to == from {
+            Vec::new()
+        } else {
+            vec![Event::Moved {
+                head: head.to_string(),
+                to: tree.nodes[to].id,
+            }]
+        };
         Ok((events, Moved { from, to }))
     })?;
     Ok(moved)
@@ -31,7 +43,15 @@ fn move_head(workspace: &Workspace, head: &str, why: &str, pick: impl FnOnce(&Tr
 pub fn undo(workspace: &Workspace, head: &str, steps: usize) -> Result<Moved> {
     move_head(workspace, head, "undo", |tree, from| {
         let path = tree.ancestry(from);
-        path.get(steps).copied().ok_or_else(|| Error::new(Kind::Usage, format!("cannot undo {steps} steps: the head is {} steps from the start", path.len() - 1)))
+        path.get(steps).copied().ok_or_else(|| {
+            Error::new(
+                Kind::Usage,
+                format!(
+                    "cannot undo {steps} steps: the head is {} steps from the start",
+                    path.len() - 1
+                ),
+            )
+        })
     })
 }
 
@@ -59,7 +79,13 @@ pub fn goto(workspace: &Workspace, head: &str, number: usize) -> Result<Moved> {
         if number < tree.nodes.len() {
             Ok(number)
         } else {
-            Err(Error::new(Kind::Usage, format!("there is no step {number}. The last one is {}.", tree.nodes.len() - 1)))
+            Err(Error::new(
+                Kind::Usage,
+                format!(
+                    "there is no step {number}. The last one is {}.",
+                    tree.nodes.len() - 1
+                ),
+            ))
         }
     })
 }
@@ -70,14 +96,28 @@ pub fn fork(workspace: &Workspace, name: &str, from: &str, at: Option<usize>) ->
     let (_, at) = workspace.transact(|tree| {
         require_open(tree)?;
         if tree.heads.contains_key(name) {
-            return Err(Error::new(Kind::Usage, format!("a head named {name:?} already exists")));
+            return Err(Error::new(
+                Kind::Usage,
+                format!("a head named {name:?} already exists"),
+            ));
         }
         let at = match at {
             Some(number) if number < tree.nodes.len() => number,
-            Some(number) => return Err(Error::new(Kind::Usage, format!("there is no step {number}"))),
+            Some(number) => {
+                return Err(Error::new(
+                    Kind::Usage,
+                    format!("there is no step {number}"),
+                ))
+            }
             None => tree.head(from)?,
         };
-        Ok((vec![Event::Forked { head: name.to_string(), at: tree.nodes[at].id }], at))
+        Ok((
+            vec![Event::Forked {
+                head: name.to_string(),
+                at: tree.nodes[at].id,
+            }],
+            at,
+        ))
     })?;
     Ok(at)
 }
@@ -91,7 +131,12 @@ pub fn drop_head(workspace: &Workspace, name: &str) -> Result<()> {
     workspace.transact(|tree| {
         require_open(tree)?;
         tree.head(name)?;
-        Ok((vec![Event::Dropped { head: name.to_string() }], ()))
+        Ok((
+            vec![Event::Dropped {
+                head: name.to_string(),
+            }],
+            (),
+        ))
     })?;
     crate::store::layer::remove_tree(&workspace.head_dir(name))?;
     Ok(())

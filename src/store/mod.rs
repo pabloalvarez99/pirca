@@ -47,15 +47,22 @@ thread_local! {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// A short random name made of lowercase letters and digits.
 pub fn random_name(length: usize) -> Result<String> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut bytes = vec![0u8; length];
-    File::open("/dev/urandom").and_then(|mut source| source.read_exact(&mut bytes)).context(|| "reading /dev/urandom".into())?;
-    Ok(bytes.iter().map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char).collect())
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .context(|| "reading /dev/urandom".into())?;
+    Ok(bytes
+        .iter()
+        .map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char)
+        .collect())
 }
 
 pub struct Store {
@@ -65,13 +72,24 @@ pub struct Store {
 impl Store {
     /// The store named by `PIRCA_STORE`, or the conventional place for per-user state.
     pub fn locate() -> Result<Store> {
-        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
         let dir = var("PIRCA_STORE")
             .or_else(|| var("XDG_STATE_HOME").map(|state| state.join("pirca")))
             .or_else(|| var("HOME").map(|home| home.join(".local/state/pirca")))
-            .ok_or_else(|| Error::new(Kind::Usage, "cannot find a place for pirca's state: set PIRCA_STORE or HOME"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    Kind::Usage,
+                    "cannot find a place for pirca's state: set PIRCA_STORE or HOME",
+                )
+            })?;
         fs::create_dir_all(&dir).context(|| format!("creating {}", dir.display()))?;
-        let dir = dir.canonicalize().context(|| format!("resolving {}", dir.display()))?;
+        let dir = dir
+            .canonicalize()
+            .context(|| format!("resolving {}", dir.display()))?;
         Ok(Store { dir })
     }
 
@@ -93,7 +111,11 @@ impl Store {
     /// costs time in proportion to its length, so a caller that needs it takes it from here.
     pub fn find_loaded(&self, dir: &Path) -> Result<Option<(Workspace, Tree)>> {
         for root in dir.ancestors() {
-            let candidate = Workspace { dir: self.workspace_dir(root), root: root.to_path_buf(), closed: self.dir.join("closed") };
+            let candidate = Workspace {
+                dir: self.workspace_dir(root),
+                root: root.to_path_buf(),
+                closed: self.dir.join("closed"),
+            };
             if !candidate.dir.join("journal").exists() {
                 continue;
             }
@@ -102,7 +124,9 @@ impl Store {
                 continue;
             }
             match tree.status {
-                tree::Status::Open | tree::Status::Committing(_) => return Ok(Some((candidate, tree))),
+                tree::Status::Open | tree::Status::Committing(_) => {
+                    return Ok(Some((candidate, tree)))
+                }
                 // The process that ended this workspace died before it could tidy up.
                 tree::Status::Committed | tree::Status::Discarded => candidate.archive()?,
             }
@@ -129,7 +153,8 @@ impl Store {
         // does not exist or is complete.
         let staging = parent.join(format!(".new-{}", random_name(10)?));
         for sub in ["layers", "manifests", "heads", "home", "out"] {
-            fs::create_dir_all(staging.join(sub)).context(|| format!("creating {}", staging.display()))?;
+            fs::create_dir_all(staging.join(sub))
+                .context(|| format!("creating {}", staging.display()))?;
         }
         let (line, _) = journal::encode(0, now_ms(), journal::NO_PREVIOUS, &Event::Opened(opened));
         let mut file = File::create(staging.join("journal"))?;
@@ -137,21 +162,37 @@ impl Store {
         file.sync_data()?;
         if let Err(error) = fs::rename(&staging, &dir) {
             layer::remove_tree(&staging).ok();
-            return Err(Error::new(Kind::Busy, format!("a workspace for {} already exists ({error})", root.display())));
+            return Err(Error::new(
+                Kind::Busy,
+                format!(
+                    "a workspace for {} already exists ({error})",
+                    root.display()
+                ),
+            ));
         }
-        Ok(Workspace { dir, root: root.to_path_buf(), closed: self.dir.join("closed") })
+        Ok(Workspace {
+            dir,
+            root: root.to_path_buf(),
+            closed: self.dir.join("closed"),
+        })
     }
 
     /// Every open workspace in the store.
     pub fn list(&self) -> Result<Vec<Workspace>> {
         let mut found = Vec::new();
-        let Ok(items) = fs::read_dir(self.dir.join("ws")) else { return Ok(found) };
+        let Ok(items) = fs::read_dir(self.dir.join("ws")) else {
+            return Ok(found);
+        };
         for item in items {
             let dir = item?.path();
             if !dir.join("journal").exists() {
                 continue;
             }
-            let mut workspace = Workspace { dir, root: PathBuf::new(), closed: self.dir.join("closed") };
+            let mut workspace = Workspace {
+                dir,
+                root: PathBuf::new(),
+                closed: self.dir.join("closed"),
+            };
             workspace.root = PathBuf::from(workspace.load()?.opened.root);
             found.push(workspace);
         }
@@ -171,7 +212,11 @@ pub struct Workspace {
 impl Workspace {
     fn journal(&self, exclusive: bool) -> Result<File> {
         let path = self.dir.join("journal");
-        let file = OpenOptions::new().read(true).write(true).open(&path).context(|| format!("opening {}", path.display()))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .context(|| format!("opening {}", path.display()))?;
         sys::lock_file(&file, exclusive, true).context(|| "locking the journal".into())?;
         Ok(file)
     }
@@ -225,7 +270,10 @@ impl Workspace {
     ///
     /// This is the only way the journal grows, so every decision is made against the state it
     /// will be appended to.
-    pub fn transact<T>(&self, decide: impl FnOnce(&Tree) -> Result<(Vec<Event>, T)>) -> Result<(Tree, T)> {
+    pub fn transact<T>(
+        &self,
+        decide: impl FnOnce(&Tree) -> Result<(Vec<Event>, T)>,
+    ) -> Result<(Tree, T)> {
         let mut file = self.journal(true)?;
         let (mut tree, end) = self.read(&mut file)?;
         let (events, value) = decide(&tree)?;
@@ -239,7 +287,11 @@ impl Workspace {
             tree.apply(record)?;
         }
         let end = journal::append(&mut file, &end, &records)?;
-        READ.with(|known| known.borrow_mut().insert(self.dir.clone(), (tree.clone(), end)));
+        READ.with(|known| {
+            known
+                .borrow_mut()
+                .insert(self.dir.clone(), (tree.clone(), end))
+        });
         Ok((tree, value))
     }
 
@@ -281,15 +333,31 @@ impl Workspace {
     pub fn lock_head(&self, head: &str, doing: &str) -> Result<HeadLock> {
         check_head_path(head)?;
         let path = self.dir.join("heads").join(format!("{head}.lock"));
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).context(|| format!("opening {}", path.display()))?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .context(|| format!("opening {}", path.display()))?;
         if !sys::lock_file(&file, true, false).context(|| "locking the head".into())? {
             let mut holder = String::new();
             file.read_to_string(&mut holder).ok();
             let holder = Json::parse(&holder).ok();
-            let describe = |key: &str| holder.as_ref().and_then(|holder| holder.get(key)).map(|value| value.to_string()).unwrap_or_else(|| "?".into());
+            let describe = |key: &str| {
+                holder
+                    .as_ref()
+                    .and_then(|holder| holder.get(key))
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "?".into())
+            };
             return Err(Error::new(Kind::Busy, format!("head {head:?} is busy: process {} is running {}. Wait for it, or use another head with --head.", describe("pid"), describe("doing"))));
         }
-        let note = Json::object([("pid", Json::from(std::process::id() as u64)), ("since", now_ms().into()), ("doing", doing.into())]);
+        let note = Json::object([
+            ("pid", Json::from(std::process::id() as u64)),
+            ("since", now_ms().into()),
+            ("doing", doing.into()),
+        ]);
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(note.to_string().as_bytes())?;
@@ -327,7 +395,9 @@ impl Workspace {
     /// gone: a directory with no permission bits that nothing can reuse. Without this, a plain
     /// `rm -r` of the store would fail on it.
     pub fn tidy(&self, head: &str) {
-        let Ok(views) = fs::read_dir(self.head_dir(head)) else { return };
+        let Ok(views) = fs::read_dir(self.head_dir(head)) else {
+            return;
+        };
         for view in views.flatten() {
             layer::remove_tree(&view.path().join("work")).ok();
         }
@@ -347,7 +417,13 @@ impl Workspace {
         fs::write(&path, &text).context(|| format!("writing {}", path.display()))?;
         fs::rename(upper, self.layer_dir(&id)).context(|| format!("storing layer {id}"))?;
         let totals = manifest.totals();
-        Ok(LayerRef { id, digest: Digest::of(text.as_bytes()), written: totals.written, deleted: totals.deleted, bytes: totals.bytes })
+        Ok(LayerRef {
+            id,
+            digest: Digest::of(text.as_bytes()),
+            written: totals.written,
+            deleted: totals.deleted,
+            bytes: totals.bytes,
+        })
     }
 
     fn manifest_path(&self, id: &str) -> PathBuf {
@@ -363,7 +439,9 @@ impl Workspace {
         let path = self.manifest_path(&layer.id);
         if let Ok(text) = fs::read_to_string(&path) {
             if Digest::of(text.as_bytes()) == layer.digest {
-                return Manifest::decode(&text).map_err(|why| Error::new(Kind::Corrupt, format!("layer {}: {why}", layer.id)));
+                return Manifest::decode(&text).map_err(|why| {
+                    Error::new(Kind::Corrupt, format!("layer {}: {why}", layer.id))
+                });
             }
         }
         let scanned = layer::scan(&self.layer_dir(&layer.id))?;
@@ -385,10 +463,16 @@ impl Workspace {
 
     /// Ends the workspace on disk: the journal is kept under `closed`, everything else goes.
     pub fn archive(&self) -> Result<()> {
-        fs::create_dir_all(&self.closed).context(|| format!("creating {}", self.closed.display()))?;
-        let name = self.dir.file_name().and_then(|name| name.to_str()).unwrap_or("workspace");
+        fs::create_dir_all(&self.closed)
+            .context(|| format!("creating {}", self.closed.display()))?;
+        let name = self
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace");
         let kept = self.closed.join(format!("{name}-{}.journal", now_ms()));
-        fs::rename(self.dir.join("journal"), &kept).context(|| format!("archiving the journal to {}", kept.display()))?;
+        fs::rename(self.dir.join("journal"), &kept)
+            .context(|| format!("archiving the journal to {}", kept.display()))?;
         layer::remove_tree(&self.dir).context(|| format!("removing {}", self.dir.display()))
     }
 }
@@ -402,17 +486,30 @@ pub struct HeadLock {
 /// Whether a head's name can be part of a path under `heads`. This admits the names a person
 /// may give and the names of lanes, which hold a dot so that no person's head can be one.
 fn check_head_path(name: &str) -> Result<()> {
-    let plain = !name.is_empty() && name.len() <= 48 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.') && !name.starts_with(['-', '.']);
+    let plain = !name.is_empty()
+        && name.len() <= 48
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.'
+        })
+        && !name.starts_with(['-', '.']);
     if plain {
         Ok(())
     } else {
-        Err(Error::new(Kind::Usage, format!("{name:?} is not the name of a head")))
+        Err(Error::new(
+            Kind::Usage,
+            format!("{name:?} is not the name of a head"),
+        ))
     }
 }
 
 /// Whether a person may give a head this name.
 pub fn check_head_name(name: &str) -> Result<()> {
-    let plain = !name.is_empty() && name.len() <= 32 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') && !name.starts_with('-');
+    let plain = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !name.starts_with('-');
     if plain {
         Ok(())
     } else {

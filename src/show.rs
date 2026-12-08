@@ -60,7 +60,10 @@ pub fn count(n: u64, one: &str, many: &str) -> String {
 
 /// Cuts a command to fit a column, marking the cut.
 pub fn clip(text: &str, width: usize) -> String {
-    let one_line: String = text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let one_line: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
     if one_line.chars().count() <= width {
         return one_line;
     }

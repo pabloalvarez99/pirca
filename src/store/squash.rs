@@ -80,8 +80,14 @@ fn is_name(name: &str) -> bool {
 
 /// The squashes that are on disk, by name.
 fn built(dir: &Path) -> BTreeSet<String> {
-    let Ok(entries) = fs::read_dir(dir) else { return BTreeSet::new() };
-    entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| is_name(name)).collect()
+    let Ok(entries) = fs::read_dir(dir) else {
+        return BTreeSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_name(name))
+        .collect()
 }
 
 /// Takes the shared lock on a squash, if it is there.
@@ -99,7 +105,10 @@ fn hold(dir: &Path) -> io::Result<Option<Held>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok((named == lock.metadata()?.ino()).then(|| Held { dir: dir.to_path_buf(), _lock: lock }))
+    Ok((named == lock.metadata()?.ino()).then(|| Held {
+        dir: dir.to_path_buf(),
+        _lock: lock,
+    }))
 }
 
 /// The lock of whoever builds or removes squashes in a workspace.
@@ -115,10 +124,33 @@ fn alone(dir: &Path) -> io::Result<File> {
 pub fn below(workspace: &Workspace, tree: &Tree, state: usize) -> Result<Below> {
     let (most, apart) = limits();
     // The steps behind the state that changed something, newest first.
-    let steps: Vec<(usize, &str)> = tree.ancestry(state).into_iter().filter_map(|number| Some((number, tree.nodes[number].step.as_ref()?.layer.as_ref()?.id.as_str()))).collect();
-    let newest = |count: usize| steps[..count].iter().map(|(_, id)| id.to_string()).collect();
+    let steps: Vec<(usize, &str)> = tree
+        .ancestry(state)
+        .into_iter()
+        .filter_map(|number| {
+            Some((
+                number,
+                tree.nodes[number]
+                    .step
+                    .as_ref()?
+                    .layer
+                    .as_ref()?
+                    .id
+                    .as_str(),
+            ))
+        })
+        .collect();
+    let newest = |count: usize| {
+        steps[..count]
+            .iter()
+            .map(|(_, id)| id.to_string())
+            .collect()
+    };
     if steps.len() <= most {
-        return Ok(Below { layers: newest(steps.len()), squash: None });
+        return Ok(Below {
+            layers: newest(steps.len()),
+            squash: None,
+        });
     }
     let dir = workspace.squash_dir();
     // A squash at the step with `kept` newer layers leaves `kept` layers and itself to mount.
@@ -146,7 +178,10 @@ pub fn below(workspace: &Workspace, tree: &Tree, state: usize) -> Result<Below> 
         Ok((apart, build(workspace, tree, steps[apart].0, &dir)?))
     })();
     let (kept, held) = found.context(|| format!("combining the layers behind step {state}"))?;
-    Ok(Below { layers: newest(kept), squash: Some(held) })
+    Ok(Below {
+        layers: newest(kept),
+        squash: Some(held),
+    })
 }
 
 /// Builds the squash for the layers of `state`, and removes the ones no head stands on.
@@ -160,7 +195,8 @@ fn build(workspace: &Workspace, tree: &Tree, state: usize, dir: &Path) -> io::Re
     fs::create_dir(&staging)?;
     write(&view.merged(), &staging)?;
     fs::rename(&staging, dir.join(&name))?;
-    let held = hold(&dir.join(&name))?.ok_or_else(|| io::Error::other("the squash was removed as soon as it was built"))?;
+    let held = hold(&dir.join(&name))?
+        .ok_or_else(|| io::Error::other("the squash was removed as soon as it was built"))?;
     tidy(tree, dir);
     Ok(held)
 }
@@ -176,13 +212,18 @@ fn write(merged: &[Merged], into: &Path) -> io::Result<()> {
                 directories.push((from, to, item.mode, *opaque));
             }
             // A second name for the layer's own file, link, pipe or mark of deletion.
-            What::File { .. } | What::Symlink { .. } | What::Whiteout | What::Special => fs::hard_link(&from, &to)?,
+            What::File { .. } | What::Symlink { .. } | What::Whiteout | What::Special => {
+                fs::hard_link(&from, &to)?
+            }
         }
     }
     // A directory gets its mode and its time once it is full. A name put into it changes
     // its time, and its mode can be one that lets nothing in.
     for (from, to, mode, opaque) in directories.into_iter().rev() {
-        for name in sys::list_xattrs(&from)?.into_iter().filter(|name| layer::is_users_own(name)) {
+        for name in sys::list_xattrs(&from)?
+            .into_iter()
+            .filter(|name| layer::is_users_own(name))
+        {
             if let Some(value) = sys::get_xattr(&from, &name)? {
                 sys::set_xattr(&to, &name, &value)?;
             }
@@ -202,8 +243,19 @@ fn write(merged: &[Merged], into: &Path) -> io::Result<()> {
 /// what cannot be removed now stays for the next time.
 fn tidy(tree: &Tree, dir: &Path) {
     let built = built(dir);
-    let wanted: BTreeSet<String> = tree.heads.values().filter_map(|at| tree.ancestry(*at).into_iter().map(|number| name_of(&tree.nodes[number].id)).find(|name| built.contains(name))).collect();
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let wanted: BTreeSet<String> = tree
+        .heads
+        .values()
+        .filter_map(|at| {
+            tree.ancestry(*at)
+                .into_iter()
+                .map(|number| name_of(&tree.nodes[number].id))
+                .find(|name| built.contains(name))
+        })
+        .collect();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_name(&name) && !wanted.contains(&name) {
@@ -216,7 +268,9 @@ fn tidy(tree: &Tree, dir: &Path) {
 
 /// Removes a squash unless a command runs on it. The caller is alone.
 fn remove(squash: &Path) -> bool {
-    let Ok(lock) = File::open(squash) else { return false };
+    let Ok(lock) = File::open(squash) else {
+        return false;
+    };
     if !sys::lock_file(&lock, true, false).unwrap_or(false) {
         return false;
     }
@@ -227,7 +281,16 @@ fn remove(squash: &Path) -> bool {
 
 /// The manifest of the one layer that many make.
 fn manifest_of(merged: Vec<Merged>) -> Manifest {
-    Manifest { items: merged.into_iter().map(|merged| Item { path: merged.path, mode: merged.mode, what: merged.what.clone() }).collect() }
+    Manifest {
+        items: merged
+            .into_iter()
+            .map(|merged| Item {
+                path: merged.path,
+                mode: merged.mode,
+                what: merged.what.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// What `verify` learns about one squash.
@@ -247,10 +310,18 @@ pub fn check(workspace: &Workspace, tree: &Tree) -> Result<Vec<Checked>> {
     let dir = workspace.squash_dir();
     let mut checked = Vec::new();
     for name in built(&dir) {
-        let Some(step) = tree.nodes.iter().position(|node| name_of(&node.id) == name) else { continue };
-        let Some(held) = hold(&dir.join(&name)).context(|| format!("locking the squash of step {step}"))? else { continue };
+        let Some(step) = tree.nodes.iter().position(|node| name_of(&node.id) == name) else {
+            continue;
+        };
+        let Some(held) =
+            hold(&dir.join(&name)).context(|| format!("locking the squash of step {step}"))?
+        else {
+            continue;
+        };
         // A layer that is damaged is reported as such, and says nothing about the squash.
-        let Ok(view) = View::at(workspace, tree, step) else { continue };
+        let Ok(view) = View::at(workspace, tree, step) else {
+            continue;
+        };
         let expected = manifest_of(view.merged());
         let found = layer::scan(&held.dir)?;
         let differs = (found.digest() != expected.digest()).then_some((expected, found));
@@ -259,7 +330,11 @@ pub fn check(workspace: &Workspace, tree: &Tree) -> Result<Vec<Checked>> {
             drop(held);
             removed = alone(&dir).is_ok_and(|_alone| remove(&dir.join(&name)));
         }
-        checked.push(Checked { step, differs, removed });
+        checked.push(Checked {
+            step,
+            differs,
+            removed,
+        });
     }
     Ok(checked)
 }
@@ -279,7 +354,12 @@ mod tests {
     }
 
     fn kind(path: &Path) -> layer::Kind {
-        layer::list(path.parent().unwrap()).unwrap().into_iter().find(|entry| Some(entry.name.as_os_str()) == path.file_name()).unwrap().kind
+        layer::list(path.parent().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|entry| Some(entry.name.as_os_str()) == path.file_name())
+            .unwrap()
+            .kind
     }
 
     #[test]
@@ -309,23 +389,69 @@ mod tests {
         });
         let squash = squashed(&fixture);
         let read = |path: &str| fs::read_to_string(squash.join(path)).unwrap();
-        assert_eq!((read("a.txt"), read("d/over.txt"), read("was-dir"), read("emptied/fresh.txt")), ("new".into(), "new".into(), "now a file".into(), "fresh".into()));
-        assert!(!squash.join("emptied/old.txt").exists(), "a directory that replaced another does not show what the other held");
-        assert_eq!(kind(&squash.join("emptied")), layer::Kind::Dir { opaque: true });
-        assert_eq!(kind(&squash.join("d")), layer::Kind::Dir { opaque: false }, "a directory that merged still lets the real one show");
-        assert_eq!(kind(&squash.join("d/kept.txt")), layer::Kind::Whiteout, "a deletion stays, for the real directory may have the name");
-        assert_eq!(kind(&squash.join("gone.txt")), layer::Kind::Dir { opaque: true }, "a directory over a deleted name shows nothing older");
-        assert_eq!(fs::read_link(squash.join("link")).unwrap(), Path::new("a.txt"));
-        assert_eq!(layer::scan(&squash).unwrap(), manifest_of(fixture.view.merged()));
+        assert_eq!(
+            (
+                read("a.txt"),
+                read("d/over.txt"),
+                read("was-dir"),
+                read("emptied/fresh.txt")
+            ),
+            (
+                "new".into(),
+                "new".into(),
+                "now a file".into(),
+                "fresh".into()
+            )
+        );
+        assert!(
+            !squash.join("emptied/old.txt").exists(),
+            "a directory that replaced another does not show what the other held"
+        );
+        assert_eq!(
+            kind(&squash.join("emptied")),
+            layer::Kind::Dir { opaque: true }
+        );
+        assert_eq!(
+            kind(&squash.join("d")),
+            layer::Kind::Dir { opaque: false },
+            "a directory that merged still lets the real one show"
+        );
+        assert_eq!(
+            kind(&squash.join("d/kept.txt")),
+            layer::Kind::Whiteout,
+            "a deletion stays, for the real directory may have the name"
+        );
+        assert_eq!(
+            kind(&squash.join("gone.txt")),
+            layer::Kind::Dir { opaque: true },
+            "a directory over a deleted name shows nothing older"
+        );
+        assert_eq!(
+            fs::read_link(squash.join("link")).unwrap(),
+            Path::new("a.txt")
+        );
+        assert_eq!(
+            layer::scan(&squash).unwrap(),
+            manifest_of(fixture.view.merged())
+        );
     }
 
     #[test]
     fn nothing_is_copied() {
         let mut fixture = Fixture::new(&[]);
-        fixture.layer(100, |layer| put(&layer.join("src/big.bin"), "the bytes of a large file"));
+        fixture.layer(100, |layer| {
+            put(&layer.join("src/big.bin"), "the bytes of a large file")
+        });
         let squash = squashed(&fixture);
-        let (in_squash, in_layer) = (fs::metadata(squash.join("src/big.bin")).unwrap(), fs::metadata(fixture.dir.path().join("layer-0/src/big.bin")).unwrap());
-        assert_eq!((in_squash.ino(), in_squash.nlink()), (in_layer.ino(), 2), "the file in the squash is a second name for the one in the layer");
+        let (in_squash, in_layer) = (
+            fs::metadata(squash.join("src/big.bin")).unwrap(),
+            fs::metadata(fixture.dir.path().join("layer-0/src/big.bin")).unwrap(),
+        );
+        assert_eq!(
+            (in_squash.ino(), in_squash.nlink()),
+            (in_layer.ino(), 2),
+            "the file in the squash is a second name for the one in the layer"
+        );
     }
 
     #[test]
@@ -344,15 +470,28 @@ mod tests {
         let squash = squashed(&fixture);
         let meta = fs::metadata(squash.join("d")).unwrap();
         assert_eq!(meta.mode() & 0o7777, 0o750);
-        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_600_000_000, 123_000_000));
-        assert_eq!(sys::get_xattr(&squash.join("d"), "user.note").unwrap().as_deref(), Some(&b"kept"[..]));
+        assert_eq!(
+            (meta.mtime(), meta.mtime_nsec()),
+            (1_600_000_000, 123_000_000)
+        );
+        assert_eq!(
+            sys::get_xattr(&squash.join("d"), "user.note")
+                .unwrap()
+                .as_deref(),
+            Some(&b"kept"[..])
+        );
         assert!(squash.join("d/one.txt").exists() && squash.join("d/two.txt").exists());
     }
 
     #[test]
     fn names_tell_squashes_from_what_a_dead_process_left() {
         assert!(is_name("c705ca386f6cb7b5"));
-        for other in ["c705ca386f6cb7b5.new", "c705ca386f6cb7b5.old", "c705", "c705ca386f6cb7bz"] {
+        for other in [
+            "c705ca386f6cb7b5.new",
+            "c705ca386f6cb7b5.old",
+            "c705",
+            "c705ca386f6cb7bz",
+        ] {
             assert!(!is_name(other), "{other}");
         }
     }

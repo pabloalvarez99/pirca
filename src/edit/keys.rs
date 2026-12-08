@@ -38,7 +38,9 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 enum State {
     Ground,
     /// Inside a character of several bytes. `need` more are to come.
-    Utf8 { need: usize },
+    Utf8 {
+        need: usize,
+    },
     /// After ESC.
     Escape,
     /// After ESC [. The bytes of the sequence so far are in `pending`.
@@ -57,7 +59,10 @@ pub struct Decoder {
 
 impl Default for Decoder {
     fn default() -> Decoder {
-        Decoder { state: State::Ground, pending: Vec::new() }
+        Decoder {
+            state: State::Ground,
+            pending: Vec::new(),
+        }
     }
 }
 
@@ -93,7 +98,9 @@ impl Decoder {
                     return;
                 }
                 self.state = State::Ground;
-                let decoded = std::str::from_utf8(&self.pending).ok().and_then(|text| text.chars().next());
+                let decoded = std::str::from_utf8(&self.pending)
+                    .ok()
+                    .and_then(|text| text.chars().next());
                 self.pending.clear();
                 keys.push(decoded.map_or(Key::Unknown, Key::Char));
             }
@@ -140,7 +147,9 @@ impl Decoder {
                 self.pending.push(byte);
                 if self.pending.ends_with(PASTE_END) {
                     self.pending.truncate(self.pending.len() - PASTE_END.len());
-                    let text = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).replace("\r\n", "\n").replace('\r', "\n");
+                    let text = String::from_utf8_lossy(&std::mem::take(&mut self.pending))
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
                     self.state = State::Ground;
                     keys.push(Key::Paste(text));
                 }
@@ -180,7 +189,12 @@ impl Decoder {
 
 /// The key a control sequence stands for, from its parameters and its final byte.
 fn csi(parameters: &[u8], last: u8) -> Key {
-    let mut numbers = parameters.split(|byte| *byte == b';').map(|part| std::str::from_utf8(part).ok().and_then(|text| text.parse::<u32>().ok()).unwrap_or(1));
+    let mut numbers = parameters.split(|byte| *byte == b';').map(|part| {
+        std::str::from_utf8(part)
+            .ok()
+            .and_then(|text| text.parse::<u32>().ok())
+            .unwrap_or(1)
+    });
     let (first, modifier) = (numbers.next().unwrap_or(1), numbers.next().unwrap_or(1));
     // Modifier 3 is Alt, 5 is Ctrl, and terminals send one or the other to move by words.
     let by_word = matches!(modifier, 3 | 5 | 7);
@@ -221,13 +235,25 @@ mod tests {
     #[test]
     fn plain_text_and_control_keys() {
         assert_eq!(keys(b"ls\r"), [Key::Char('l'), Key::Char('s'), Key::Enter]);
-        assert_eq!(keys(b"\x01\x05\x0b\x7f\t"), [Key::Ctrl('a'), Key::Ctrl('e'), Key::Ctrl('k'), Key::Backspace, Key::Tab]);
+        assert_eq!(
+            keys(b"\x01\x05\x0b\x7f\t"),
+            [
+                Key::Ctrl('a'),
+                Key::Ctrl('e'),
+                Key::Ctrl('k'),
+                Key::Backspace,
+                Key::Tab
+            ]
+        );
         assert_eq!(keys(b"\x03\x04"), [Key::Ctrl('c'), Key::Ctrl('d')]);
     }
 
     #[test]
     fn characters_of_several_bytes_arrive_whole() {
-        assert_eq!(keys("ñ日🚀".as_bytes()), [Key::Char('ñ'), Key::Char('日'), Key::Char('🚀')]);
+        assert_eq!(
+            keys("ñ日🚀".as_bytes()),
+            [Key::Char('ñ'), Key::Char('日'), Key::Char('🚀')]
+        );
         // A character cut short is dropped, and what follows it is still read.
         assert_eq!(keys(b"\xe6\x97a"), [Key::Unknown, Key::Char('a')]);
         assert_eq!(keys(b"\xffa"), [Key::Unknown, Key::Char('a')]);
@@ -235,12 +261,33 @@ mod tests {
 
     #[test]
     fn arrows_and_editing_keys_in_the_forms_terminals_send() {
-        assert_eq!(keys(b"\x1b[A\x1b[B\x1b[C\x1b[D"), [Key::Up, Key::Down, Key::Right, Key::Left]);
+        assert_eq!(
+            keys(b"\x1b[A\x1b[B\x1b[C\x1b[D"),
+            [Key::Up, Key::Down, Key::Right, Key::Left]
+        );
         assert_eq!(keys(b"\x1bOA\x1bOH\x1bOF"), [Key::Up, Key::Home, Key::End]);
-        assert_eq!(keys(b"\x1b[H\x1b[F\x1b[1~\x1b[4~\x1b[3~"), [Key::Home, Key::End, Key::Home, Key::End, Key::Delete]);
-        assert_eq!(keys(b"\x1b[1;5C\x1b[1;5D\x1b[1;3C"), [Key::WordRight, Key::WordLeft, Key::WordRight]);
-        assert_eq!(keys(b"\x1bb\x1bf\x1b\x7f\x1b\r"), [Key::Alt('b'), Key::Alt('f'), Key::AltBackspace, Key::AltEnter]);
-        assert_eq!(keys(b"\x1b[15~\x1b[Z"), [Key::Unknown, Key::Unknown], "a function key and a back tab are not used");
+        assert_eq!(
+            keys(b"\x1b[H\x1b[F\x1b[1~\x1b[4~\x1b[3~"),
+            [Key::Home, Key::End, Key::Home, Key::End, Key::Delete]
+        );
+        assert_eq!(
+            keys(b"\x1b[1;5C\x1b[1;5D\x1b[1;3C"),
+            [Key::WordRight, Key::WordLeft, Key::WordRight]
+        );
+        assert_eq!(
+            keys(b"\x1bb\x1bf\x1b\x7f\x1b\r"),
+            [
+                Key::Alt('b'),
+                Key::Alt('f'),
+                Key::AltBackspace,
+                Key::AltEnter
+            ]
+        );
+        assert_eq!(
+            keys(b"\x1b[15~\x1b[Z"),
+            [Key::Unknown, Key::Unknown],
+            "a function key and a back tab are not used"
+        );
     }
 
     #[test]
@@ -257,6 +304,13 @@ mod tests {
     #[test]
     fn pasted_text_is_one_key_whatever_it_holds() {
         let pasted = keys(b"a\x1b[200~rm -rf x\r\necho done\rlast\x1b[A\x03\x1b[201~b");
-        assert_eq!(pasted, [Key::Char('a'), Key::Paste("rm -rf x\necho done\nlast\x1b[A\x03".into()), Key::Char('b')]);
+        assert_eq!(
+            pasted,
+            [
+                Key::Char('a'),
+                Key::Paste("rm -rf x\necho done\nlast\x1b[A\x03".into()),
+                Key::Char('b')
+            ]
+        );
     }
 }

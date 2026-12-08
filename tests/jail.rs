@@ -19,8 +19,19 @@ fn a_read_only_path_is_not_written_even_when_its_mount_would_let_it() {
     fs::write(kept.join("file"), "as it was\n").unwrap();
     let dir = kept.to_str().unwrap();
     let attempts = format!("echo changed > {dir}/file; echo new > {dir}/new; rm {dir}/file; mv {dir}/file {dir}/moved; mkdir {dir}/made; ln -s file {dir}/link; true");
-    let run = |sandbox: &Sandbox| text(&sandbox.pirca(&["run", "--root", ".", "--ro", dir, "--", "sh", "-c", &attempts]).stderr);
-    let is_as_it_was = || fs::read_dir(&kept).unwrap().count() == 1 && fs::read_to_string(kept.join("file")).unwrap() == "as it was\n";
+    let run = |sandbox: &Sandbox| {
+        text(
+            &sandbox
+                .pirca(&[
+                    "run", "--root", ".", "--ro", dir, "--", "sh", "-c", &attempts,
+                ])
+                .stderr,
+        )
+    };
+    let is_as_it_was = || {
+        fs::read_dir(&kept).unwrap().count() == 1
+            && fs::read_to_string(kept.join("file")).unwrap() == "as it was\n"
+    };
 
     // The mount says no first.
     let said = run(&sandbox);
@@ -33,9 +44,18 @@ fn a_read_only_path_is_not_written_even_when_its_mount_would_let_it() {
 
     // pirca makes the mistake of leaving the mount writable, and the answer is still no.
     sandbox.ok(&["discard"]);
-    sandbox.env.push(("PIRCA_FAULT", "binds-lose-read-only".into()));
+    sandbox
+        .env
+        .push(("PIRCA_FAULT", "binds-lose-read-only".into()));
     let said = run(&sandbox);
-    assert_eq!((said.matches("Permission denied").count(), said.matches("Read-only file system").count()), (6, 0), "{said}");
+    assert_eq!(
+        (
+            said.matches("Permission denied").count(),
+            said.matches("Read-only file system").count()
+        ),
+        (6, 0),
+        "{said}"
+    );
     assert!(is_as_it_was());
 }
 
@@ -55,25 +75,61 @@ fn the_second_fence_leaves_alone_what_commands_do() {
     "#;
     // The error stream of the command is a file outside the jail's view.
     let errors = sandbox.beside("errors.txt");
-    let output = sandbox.command(&["run", "--root", ".", "--", "sh", "-c", script]).stderr(fs::File::create(&errors).unwrap()).output().unwrap();
-    let expected = ["move between directories", "link", "truncate and remove", "tmp, home and shm", "devices", "proc", "the error stream"].map(|what| format!("{what} 0\n")).concat();
-    assert_eq!(text(&output.stdout), expected, "{}", fs::read_to_string(&errors).unwrap());
-    assert!(fs::read_to_string(&errors).unwrap().contains("by its other name\n"));
+    let output = sandbox
+        .command(&["run", "--root", ".", "--", "sh", "-c", script])
+        .stderr(fs::File::create(&errors).unwrap())
+        .output()
+        .unwrap();
+    let expected = [
+        "move between directories",
+        "link",
+        "truncate and remove",
+        "tmp, home and shm",
+        "devices",
+        "proc",
+        "the error stream",
+    ]
+    .map(|what| format!("{what} 0\n"))
+    .concat();
+    assert_eq!(
+        text(&output.stdout),
+        expected,
+        "{}",
+        fs::read_to_string(&errors).unwrap()
+    );
+    assert!(fs::read_to_string(&errors)
+        .unwrap()
+        .contains("by its other name\n"));
 
     // And /dev holds devices, not files. Without the second fence it is a place to write.
     let made = sandbox.step_ok("echo x > /dev/made 2>/dev/null; echo $?");
-    assert_eq!(made, if has_second_fence(&sandbox) { "1\n" } else { "0\n" });
+    assert_eq!(
+        made,
+        if has_second_fence(&sandbox) {
+            "1\n"
+        } else {
+            "0\n"
+        }
+    );
 }
 
 #[test]
 fn a_command_can_write_to_the_terminal_by_name() {
     let sandbox = Sandbox::new("fence-tty");
-    let script = "echo through-stderr > /dev/stderr && echo through-tty > /dev/tty && echo status-$?";
-    let terminal = Terminal::spawn(sandbox.command(&["run", "--root", ".", "--", "sh", "-c", script]), 100, 24);
+    let script =
+        "echo through-stderr > /dev/stderr && echo through-tty > /dev/tty && echo status-$?";
+    let terminal = Terminal::spawn(
+        sandbox.command(&["run", "--root", ".", "--", "sh", "-c", script]),
+        100,
+        24,
+    );
     let (status, screen) = terminal.finish();
     assert!(status.success(), "{screen}");
     for line in ["through-stderr", "through-tty", "status-0"] {
-        assert!(screen.lines().any(|shown| shown.trim_end() == line), "{line} is missing:\n{screen}");
+        assert!(
+            screen.lines().any(|shown| shown.trim_end() == line),
+            "{line} is missing:\n{screen}"
+        );
     }
 }
 
@@ -82,7 +138,12 @@ fn selftest_tries_what_a_jail_refuses_and_leaves_nothing_behind() {
     let sandbox = Sandbox::new("selftest");
     let output = sandbox.pirca(&["selftest"]);
     let said = text(&output.stdout);
-    assert_eq!(output.status.code(), Some(0), "{said}{}", text(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{said}{}",
+        text(&output.stderr)
+    );
     // Nothing is marked NO, and the lines that are there cover every part of the jail.
     assert!(!said.contains("\n  NO  "), "{said}");
     for line in [
@@ -99,13 +160,26 @@ fn selftest_tries_what_a_jail_refuses_and_leaves_nothing_behind() {
         "  ok  a user namespace inside the jail",
         "  ok  a process it left running",
     ] {
-        assert!(said.contains(&format!("\n{line} ")), "{line:?} is missing:\n{said}");
+        assert!(
+            said.contains(&format!("\n{line} ")),
+            "{line:?} is missing:\n{said}"
+        );
     }
-    let held = said.lines().filter(|line| line.starts_with("  ok  ")).count();
+    let held = said
+        .lines()
+        .filter(|line| line.starts_with("  ok  "))
+        .count();
     assert!(said.contains(&format!("\nAll {held} held.\n")), "{said}");
     // A kernel that cannot fence abstract sockets says so, and does not call it held.
-    let fenced = said.split_whitespace().collect::<Vec<_>>().join(" ").contains("no abstract socket made outside the jail is reached");
-    let socket = said.lines().find(|line| line.contains("an abstract socket made outside the jail")).unwrap();
+    let fenced = said
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains("no abstract socket made outside the jail is reached");
+    let socket = said
+        .lines()
+        .find(|line| line.contains("an abstract socket made outside the jail"))
+        .unwrap();
     assert_eq!(socket.starts_with("  ok  "), fenced, "{said}");
     assert_eq!(socket.starts_with("  --  "), !fenced, "{said}");
 
@@ -122,14 +196,39 @@ fn the_parts_of_proc_that_speak_for_the_machine_are_covered() {
     // it reads the mount table for what would stop root. `pirca selftest` run as root, which
     // the CI does, opens the files themselves.
     let mounts = sandbox.ok(&["exec", "--root", ".", "cat /proc/self/mountinfo"]);
-    for covered in ["/proc/sys", "/proc/sysrq-trigger", "/proc/irq", "/proc/bus", "/proc/fs"] {
-        let options = mounts.lines().map(|line| line.split(' ').collect::<Vec<_>>()).find(|fields| fields.get(4) == Some(&covered)).map(|fields| fields[5].to_string());
-        assert!(options.as_deref().is_some_and(|options| options.split(',').any(|option| option == "ro")), "{covered} is not mounted read-only:\n{mounts}");
+    for covered in [
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+        "/proc/irq",
+        "/proc/bus",
+        "/proc/fs",
+    ] {
+        let options = mounts
+            .lines()
+            .map(|line| line.split(' ').collect::<Vec<_>>())
+            .find(|fields| fields.get(4) == Some(&covered))
+            .map(|fields| fields[5].to_string());
+        assert!(
+            options
+                .as_deref()
+                .is_some_and(|options| options.split(',').any(|option| option == "ro")),
+            "{covered} is not mounted read-only:\n{mounts}"
+        );
     }
     // The names of the keys in the caller's keyrings are not for a command to read.
-    assert_eq!(sandbox.ok(&["exec", "wc -c < /proc/keys; cat /proc/timer_list | wc -c"]).lines().take(2).collect::<Vec<_>>(), ["0", "0"]);
+    assert_eq!(
+        sandbox
+            .ok(&["exec", "wc -c < /proc/keys; cat /proc/timer_list | wc -c"])
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>(),
+        ["0", "0"]
+    );
     // What a process says about itself can still be written.
-    sandbox.ok(&["exec", "echo 300 > /proc/self/oom_score_adj && test \"$(cat /proc/self/oom_score_adj)\" = 300"]);
+    sandbox.ok(&[
+        "exec",
+        "echo 300 > /proc/self/oom_score_adj && test \"$(cat /proc/self/oom_score_adj)\" = 300",
+    ]);
 }
 
 #[test]
@@ -138,14 +237,29 @@ fn a_command_of_root_has_no_capabilities_either() {
     // `unshare -r` runs pirca as uid 0 of a user namespace, which is how pirca finds itself
     // when root runs it, in a container for example.
     let mut as_root = std::process::Command::new("unshare");
-    as_root.arg("-r").arg(env!("CARGO_BIN_EXE_pirca")).arg("selftest").current_dir(&sandbox.root).env("PIRCA_STORE", &sandbox.store).env("HOME", &sandbox.home).env_remove("PIRCA_FAULT");
+    as_root
+        .arg("-r")
+        .arg(env!("CARGO_BIN_EXE_pirca"))
+        .arg("selftest")
+        .current_dir(&sandbox.root)
+        .env("PIRCA_STORE", &sandbox.store)
+        .env("HOME", &sandbox.home)
+        .env_remove("PIRCA_FAULT");
     let Ok(output) = as_root.output() else {
         eprintln!("not checked: there is no `unshare` program here");
         return;
     };
     let said = text(&output.stdout);
-    assert_eq!(output.status.code(), Some(0), "{said}{}", text(&output.stderr));
-    assert!(said.contains("the caller's own (uid 0)") && said.contains("\n  ok  capabilities "), "{said}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{said}{}",
+        text(&output.stderr)
+    );
+    assert!(
+        said.contains("the caller's own (uid 0)") && said.contains("\n  ok  capabilities "),
+        "{said}"
+    );
 }
 
 #[test]
@@ -155,13 +269,32 @@ fn selftest_says_so_when_the_jail_has_a_hole() {
     sandbox.env.push(("PIRCA_FAULT", "no-filter".into()));
     let output = sandbox.pirca(&["selftest"]);
     let said = text(&output.stdout);
-    assert_eq!(output.status.code(), Some(1), "{said}{}", text(&output.stderr));
-    for line in ["  NO  the filter", "  NO  changing the mount table", "  NO  typing into the terminal", "  NO  a user namespace inside the jail"] {
-        assert!(said.contains(&format!("\n{line} ")), "{line:?} is missing:\n{said}");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{said}{}",
+        text(&output.stderr)
+    );
+    for line in [
+        "  NO  the filter",
+        "  NO  changing the mount table",
+        "  NO  typing into the terminal",
+        "  NO  a user namespace inside the jail",
+    ] {
+        assert!(
+            said.contains(&format!("\n{line} ")),
+            "{line:?} is missing:\n{said}"
+        );
     }
     // What does not depend on the filter still holds.
-    assert!(said.contains("\n  ok  a file next to the root directory "), "{said}");
-    assert!(said.contains(" did not hold. They are marked NO.\n"), "{said}");
+    assert!(
+        said.contains("\n  ok  a file next to the root directory "),
+        "{said}"
+    );
+    assert!(
+        said.contains(" did not hold. They are marked NO.\n"),
+        "{said}"
+    );
 }
 
 #[test]

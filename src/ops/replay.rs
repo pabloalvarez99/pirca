@@ -12,9 +12,9 @@
 //! Nothing is recorded and no state is made. The commands run in scratch space of their own,
 //! with an empty `/tmp`, and what they write is dropped once it has been compared.
 
+use super::require_open;
 use super::step::{self, Io, Keep, Ran, Run};
 use super::verify::a_few;
-use super::require_open;
 use crate::error::{Context, Error, Kind, Result};
 use crate::jail::Exit;
 use crate::store::journal::Step;
@@ -66,7 +66,11 @@ fn scratch_head(head: &str) -> String {
 }
 
 /// Runs the steps again and calls `tell` with each one as it ends.
-pub fn replay(workspace: &Workspace, request: &ReplayRequest, tell: &mut dyn FnMut(&Replayed, &Step)) -> Result<Report> {
+pub fn replay(
+    workspace: &Workspace,
+    request: &ReplayRequest,
+    tell: &mut dyn FnMut(&Replayed, &Step),
+) -> Result<Report> {
     let scratch = scratch_head(&request.head);
     let _lock = workspace.lock_head(&scratch, "replay")?;
     let tree = workspace.load()?;
@@ -76,32 +80,73 @@ pub fn replay(workspace: &Workspace, request: &ReplayRequest, tell: &mut dyn FnM
         numbers = tree.ancestry(tree.head(&request.head)?);
         numbers.reverse();
     }
-    let chosen: Vec<(usize, usize, &Step)> = numbers.into_iter().filter_map(|number| {
-        let node = tree.nodes.get(number)?;
-        Some((number, node.parent?, node.step.as_ref()?))
-    }).collect();
-    if let Some(unknown) = request.steps.iter().find(|number| !chosen.iter().any(|(known, _, _)| known == *number)) {
-        return Err(Error::new(Kind::Usage, format!("there is no step {unknown} to run again. `pirca log --all` lists the steps.")));
+    let chosen: Vec<(usize, usize, &Step)> = numbers
+        .into_iter()
+        .filter_map(|number| {
+            let node = tree.nodes.get(number)?;
+            Some((number, node.parent?, node.step.as_ref()?))
+        })
+        .collect();
+    if let Some(unknown) = request
+        .steps
+        .iter()
+        .find(|number| !chosen.iter().any(|(known, _, _)| known == *number))
+    {
+        return Err(Error::new(
+            Kind::Usage,
+            format!("there is no step {unknown} to run again. `pirca log --all` lists the steps."),
+        ));
     }
 
-    let clear = || layer::remove_tree(&workspace.head_dir(&scratch)).context(|| format!("clearing {}", workspace.head_dir(&scratch).display()));
+    let clear = || {
+        layer::remove_tree(&workspace.head_dir(&scratch))
+            .context(|| format!("clearing {}", workspace.head_dir(&scratch).display()))
+    };
     clear()?;
-    let mut report = Report { steps: Vec::new(), stopped: None };
+    let mut report = Report {
+        steps: Vec::new(),
+        stopped: None,
+    };
     for (number, parent, recorded) in chosen {
         // What a command had changed by the moment it was stopped is not a result.
         if matches!(recorded.exit, Exit::TimedOut | Exit::Interrupted(_)) {
-            let replayed = Replayed { step: number, verdict: Verdict::Skipped("it was stopped before it ended, so what it had changed by then is chance"), wall_ms: 0 };
+            let replayed = Replayed {
+                step: number,
+                verdict: Verdict::Skipped(
+                    "it was stopped before it ended, so what it had changed by then is chance",
+                ),
+                wall_ms: 0,
+            };
             tell(&replayed, recorded);
             report.steps.push(replayed);
             continue;
         }
-        let run = Run { program: &recorded.program, cwd: Some(PathBuf::from(&recorded.cwd)), caller_dir: None, io: Io::Dropped, caller: None, timeout: request.timeout, env: &recorded.env };
-        let ran = step::run_on(workspace, &tree, parent, &scratch, step::precise_clock_us(), run)?;
+        let run = Run {
+            program: &recorded.program,
+            cwd: Some(PathBuf::from(&recorded.cwd)),
+            caller_dir: None,
+            io: Io::Dropped,
+            caller: None,
+            timeout: request.timeout,
+            env: &recorded.env,
+        };
+        let ran = step::run_on(
+            workspace,
+            &tree,
+            parent,
+            &scratch,
+            step::precise_clock_us(),
+            run,
+        )?;
         if let Exit::Interrupted(signal) = ran.outcome.exit {
             report.stopped = Some(signal);
             break;
         }
-        let replayed = Replayed { step: number, verdict: compare(workspace, recorded, &ran)?, wall_ms: ran.outcome.usage.wall_ms };
+        let replayed = Replayed {
+            step: number,
+            verdict: compare(workspace, recorded, &ran)?,
+            wall_ms: ran.outcome.usage.wall_ms,
+        };
         tell(&replayed, recorded);
         report.steps.push(replayed);
     }
@@ -122,19 +167,36 @@ fn compare(workspace: &Workspace, recorded: &Step, ran: &Ran) -> Result<Verdict>
     if files_recorded {
         let now = layer::seal(&ran.upper)?.unwrap_or_default();
         let before = match &recorded.layer {
-            Some(layer) if layer.digest == now.digest() => return Ok(if exit.is_none() { Verdict::Same } else { Verdict::Differs { exit, paths } }),
+            Some(layer) if layer.digest == now.digest() => {
+                return Ok(if exit.is_none() {
+                    Verdict::Same
+                } else {
+                    Verdict::Differs { exit, paths }
+                })
+            }
             Some(layer) => workspace.manifest(layer)?,
             None => Manifest::default(),
         };
-        paths = a_few(before.differences(&now).into_iter().map(|(path, difference)| {
-            let path = path.display();
-            match difference {
-                Difference::Missing => format!("{path} is left alone this time"),
-                Difference::Added => format!("{path} is changed this time only"),
-                Difference::Other => format!("{path} comes out different"),
-                Difference::Mode { here, there } => format!("{path} comes out with mode {there:o}, not {here:o}"),
-            }
-        }));
+        paths = a_few(
+            before
+                .differences(&now)
+                .into_iter()
+                .map(|(path, difference)| {
+                    let path = path.display();
+                    match difference {
+                        Difference::Missing => format!("{path} is left alone this time"),
+                        Difference::Added => format!("{path} is changed this time only"),
+                        Difference::Other => format!("{path} comes out different"),
+                        Difference::Mode { here, there } => {
+                            format!("{path} comes out with mode {there:o}, not {here:o}")
+                        }
+                    }
+                }),
+        );
     }
-    Ok(if exit.is_none() && paths.is_empty() { Verdict::Same } else { Verdict::Differs { exit, paths } })
+    Ok(if exit.is_none() && paths.is_empty() {
+        Verdict::Same
+    } else {
+        Verdict::Differs { exit, paths }
+    })
 }

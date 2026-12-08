@@ -30,9 +30,14 @@ use std::path::{Component, Path, PathBuf};
 pub enum NodeKind {
     /// `content` is known for a file that comes from a layer. For a file of the real directory
     /// it is `None`, and [`Node::content`] reads it.
-    File { size: u64, content: Option<Digest> },
+    File {
+        size: u64,
+        content: Option<Digest>,
+    },
     Dir,
-    Symlink { target: PathBuf },
+    Symlink {
+        target: PathBuf,
+    },
     /// A named pipe.
     Pipe,
     /// A socket or a device.
@@ -63,23 +68,47 @@ impl Node {
     fn from_disk(location: PathBuf, in_layer: bool) -> io::Result<Option<Node>> {
         let meta = match fs::symlink_metadata(&location) {
             Ok(meta) => meta,
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
             Err(error) => return Err(error),
         };
         let file_type = meta.file_type();
         let kind = if file_type.is_dir() {
             NodeKind::Dir
         } else if file_type.is_file() {
-            NodeKind::File { size: meta.len(), content: None }
+            NodeKind::File {
+                size: meta.len(),
+                content: None,
+            }
         } else if file_type.is_symlink() {
-            NodeKind::Symlink { target: fs::read_link(&location)? }
+            NodeKind::Symlink {
+                target: fs::read_link(&location)?,
+            }
         } else if file_type.is_fifo() {
             NodeKind::Pipe
         } else {
             NodeKind::Other
         };
-        let origin = if in_layer { Origin::Layer } else { Origin::Real { changed_us: meta.ctime().max(0) as u64 * 1_000_000 + meta.ctime_nsec().max(0) as u64 / 1000 } };
-        Ok(Some(Node { kind, mode: meta.mode() & 0o7777, location, origin }))
+        let origin = if in_layer {
+            Origin::Layer
+        } else {
+            Origin::Real {
+                changed_us: meta.ctime().max(0) as u64 * 1_000_000
+                    + meta.ctime_nsec().max(0) as u64 / 1000,
+            }
+        };
+        Ok(Some(Node {
+            kind,
+            mode: meta.mode() & 0o7777,
+            location,
+            origin,
+        }))
     }
 
     pub fn is_dir(&self) -> bool {
@@ -90,8 +119,13 @@ impl Node {
     /// `None` for anything that is not a file.
     pub fn content(&self) -> io::Result<Option<Digest>> {
         match &self.kind {
-            NodeKind::File { content: Some(content), .. } => Ok(Some(*content)),
-            NodeKind::File { content: None, .. } => layer::hash(File::open(&self.location)?, &mut vec![0u8; 1 << 16]).map(Some),
+            NodeKind::File {
+                content: Some(content),
+                ..
+            } => Ok(Some(*content)),
+            NodeKind::File { content: None, .. } => {
+                layer::hash(File::open(&self.location)?, &mut vec![0u8; 1 << 16]).map(Some)
+            }
             _ => Ok(None),
         }
     }
@@ -104,13 +138,21 @@ impl Node {
         }
         match (&self.kind, &other.kind) {
             (NodeKind::File { size: a, .. }, NodeKind::File { size: b, .. }) if a != b => Ok(false),
-            (NodeKind::File { .. }, NodeKind::File { .. }) if self.location == other.location => Ok(true),
-            (NodeKind::File { .. }, NodeKind::File { .. }) => match (self.content(), other.content()) {
-                (Ok(a), Ok(b)) => Ok(a == b),
-                // A real file that its owner may not read cannot be shown to be the same.
-                (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => Ok(false),
-                (Err(error), _) | (_, Err(error)) => Err(error),
-            },
+            (NodeKind::File { .. }, NodeKind::File { .. }) if self.location == other.location => {
+                Ok(true)
+            }
+            (NodeKind::File { .. }, NodeKind::File { .. }) => {
+                match (self.content(), other.content()) {
+                    (Ok(a), Ok(b)) => Ok(a == b),
+                    // A real file that its owner may not read cannot be shown to be the same.
+                    (Err(error), _) | (_, Err(error))
+                        if error.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        Ok(false)
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
             (a, b) => Ok(a == b),
         }
     }
@@ -124,7 +166,9 @@ impl NodeKind {
             NodeKind::Dir => found.is_dir(),
             NodeKind::Symlink { .. } => found.is_symlink(),
             NodeKind::Pipe => found.is_fifo(),
-            NodeKind::Other => found.is_socket() || found.is_char_device() || found.is_block_device(),
+            NodeKind::Other => {
+                found.is_socket() || found.is_char_device() || found.is_block_device()
+            }
         }
     }
 }
@@ -151,21 +195,50 @@ impl Decided {
 
     /// The oldest start among the steps that hid the real directory here or anywhere below.
     fn oldest(&self) -> u64 {
-        let own = if self.hides_real() { self.since_us } else { u64::MAX };
-        self.children.values().map(Decided::oldest).fold(own, u64::min)
+        let own = if self.hides_real() {
+            self.since_us
+        } else {
+            u64::MAX
+        };
+        self.children
+            .values()
+            .map(Decided::oldest)
+            .fold(own, u64::min)
     }
 }
 
 /// What a path is once a newer layer's word is put on top of what older layers decided.
-fn combine(older: Option<Decided>, what: &What, mode: u32, layer: usize, started_us: u64) -> Decided {
+fn combine(
+    older: Option<Decided>,
+    what: &What,
+    mode: u32,
+    layer: usize,
+    started_us: u64,
+) -> Decided {
     match (what, older) {
         // A directory that is not opaque shows what was at the path before it. If that was a
         // directory, the two merge, and whether the real directory shows through stays as it was.
-        (What::Dir { opaque: false }, Some(older)) if matches!(older.what, What::Dir { .. }) => Decided { mode, layer, ..older },
-        (What::Dir { opaque: false }, None) => Decided { what: What::Dir { opaque: false }, mode, layer, since_us: u64::MAX, children: BTreeMap::new() },
+        (What::Dir { opaque: false }, Some(older)) if matches!(older.what, What::Dir { .. }) => {
+            Decided {
+                mode,
+                layer,
+                ..older
+            }
+        }
+        (What::Dir { opaque: false }, None) => Decided {
+            what: What::Dir { opaque: false },
+            mode,
+            layer,
+            since_us: u64::MAX,
+            children: BTreeMap::new(),
+        },
         // Anything else replaces what was there: the older layers' word and the real directory.
         (what, older) => Decided {
-            what: if matches!(what, What::Dir { .. }) { What::Dir { opaque: true } } else { what.clone() },
+            what: if matches!(what, What::Dir { .. }) {
+                What::Dir { opaque: true }
+            } else {
+                what.clone()
+            },
             mode,
             layer,
             since_us: older.map_or(started_us, |older| older.oldest().min(started_us)),
@@ -199,7 +272,11 @@ pub struct View {
 impl View {
     /// The real directory with no layers on it.
     pub fn base(root: &Path) -> View {
-        View { root: root.to_path_buf(), layers: Vec::new(), top: BTreeMap::new() }
+        View {
+            root: root.to_path_buf(),
+            layers: Vec::new(),
+            top: BTreeMap::new(),
+        }
     }
 
     /// The state `state` of a workspace. Reads the manifest of every layer below it, and
@@ -208,10 +285,21 @@ impl View {
         let mut view = View::base(&workspace.root);
         // Oldest first, so that each layer lands on what the older ones decided.
         for number in tree.ancestry(state).into_iter().rev() {
-            let Some(step) = &tree.nodes[number].step else { continue };
+            let Some(step) = &tree.nodes[number].step else {
+                continue;
+            };
             let Some(layer) = &step.layer else { continue };
             let manifest = workspace.manifest(layer)?;
-            view.add(workspace.layer_dir(&layer.id), &manifest, step.started_us).ok_or_else(|| Error::new(Kind::Corrupt, format!("the manifest of layer {} lists a path before its directory", layer.id)))?;
+            view.add(workspace.layer_dir(&layer.id), &manifest, step.started_us)
+                .ok_or_else(|| {
+                    Error::new(
+                        Kind::Corrupt,
+                        format!(
+                            "the manifest of layer {} lists a path before its directory",
+                            layer.id
+                        ),
+                    )
+                })?;
         }
         Ok(view)
     }
@@ -227,13 +315,18 @@ impl View {
             let mut siblings = &mut self.top;
             let mut parts = item.path.components().peekable();
             while let Some(part) = parts.next() {
-                let Component::Normal(name) = part else { return None };
+                let Component::Normal(name) = part else {
+                    return None;
+                };
                 if parts.peek().is_some() {
                     siblings = &mut siblings.get_mut(name)?.children;
                     continue;
                 }
                 let older = siblings.remove(name);
-                siblings.insert(name.to_os_string(), combine(older, &item.what, item.mode, index, started_us));
+                siblings.insert(
+                    name.to_os_string(),
+                    combine(older, &item.what, item.mode, index, started_us),
+                );
             }
         }
         Some(())
@@ -245,10 +338,20 @@ impl View {
     ///
     /// The paths come in the order a manifest has, a directory before what it contains.
     pub fn merged(&self) -> Vec<Merged<'_>> {
-        fn walk<'a>(view: &'a View, decided: &'a BTreeMap<OsString, Decided>, under: &Path, into: &mut Vec<Merged<'a>>) {
+        fn walk<'a>(
+            view: &'a View,
+            decided: &'a BTreeMap<OsString, Decided>,
+            under: &Path,
+            into: &mut Vec<Merged<'a>>,
+        ) {
             for (name, decided) in decided {
                 let path = under.join(name);
-                into.push(Merged { path: path.clone(), what: &decided.what, mode: decided.mode, layer: &view.layers[decided.layer] });
+                into.push(Merged {
+                    path: path.clone(),
+                    what: &decided.what,
+                    mode: decided.mode,
+                    layer: &view.layers[decided.layer],
+                });
                 walk(view, &decided.children, &path, into);
             }
         }
@@ -259,7 +362,13 @@ impl View {
 
     /// The top directory of the view.
     pub fn top(&self) -> Level<'_> {
-        Level { view: self, path: PathBuf::new(), decided: Some(&self.top), shows_real: true, hidden_since_us: None }
+        Level {
+            view: self,
+            path: PathBuf::new(),
+            decided: Some(&self.top),
+            shows_real: true,
+            hidden_since_us: None,
+        }
     }
 }
 
@@ -295,7 +404,12 @@ impl<'a> Level<'a> {
     fn names(&self, other: &Level) -> io::Result<BTreeSet<OsString>> {
         let mut names = BTreeSet::new();
         for level in [self, other] {
-            names.extend(level.decided.into_iter().flat_map(|decided| decided.keys().cloned()));
+            names.extend(
+                level
+                    .decided
+                    .into_iter()
+                    .flat_map(|decided| decided.keys().cloned()),
+            );
         }
         if self.shows_real != other.shows_real {
             match fs::read_dir(self.view.root.join(&self.path)) {
@@ -304,7 +418,11 @@ impl<'a> Level<'a> {
                         names.insert(entry?.file_name());
                     }
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -314,23 +432,41 @@ impl<'a> Level<'a> {
     /// What this level has under `name`.
     pub fn node(&self, name: &OsStr) -> io::Result<Option<Node>> {
         let Some(decided) = self.decided(name) else {
-            return if self.shows_real { Node::from_disk(self.view.root.join(&self.path).join(name), false) } else { Ok(None) };
+            return if self.shows_real {
+                Node::from_disk(self.view.root.join(&self.path).join(name), false)
+            } else {
+                Ok(None)
+            };
         };
         let location = self.view.layers[decided.layer].join(&self.path).join(name);
         let kind = match &decided.what {
             What::Whiteout => return Ok(None),
-            What::File { size, content } => NodeKind::File { size: *size, content: Some(*content) },
+            What::File { size, content } => NodeKind::File {
+                size: *size,
+                content: Some(*content),
+            },
             What::Dir { .. } => NodeKind::Dir,
-            What::Symlink { target } => NodeKind::Symlink { target: target.clone() },
+            What::Symlink { target } => NodeKind::Symlink {
+                target: target.clone(),
+            },
             // The manifest does not say which kind of special file it is. The layer does.
             What::Special => return Node::from_disk(location, true),
         };
-        Ok(Some(Node { kind, mode: decided.mode, location, origin: Origin::Layer }))
+        Ok(Some(Node {
+            kind,
+            mode: decided.mode,
+            location,
+            origin: Origin::Layer,
+        }))
     }
 
     /// Everything this level shows, by name.
     pub fn list(&self) -> io::Result<Vec<(OsString, Node)>> {
-        let mut names: BTreeSet<OsString> = self.decided.into_iter().flat_map(|decided| decided.keys().cloned()).collect();
+        let mut names: BTreeSet<OsString> = self
+            .decided
+            .into_iter()
+            .flat_map(|decided| decided.keys().cloned())
+            .collect();
         if self.shows_real {
             match fs::read_dir(self.view.root.join(&self.path)) {
                 Ok(entries) => {
@@ -338,7 +474,11 @@ impl<'a> Level<'a> {
                         names.insert(entry?.file_name());
                     }
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -355,18 +495,33 @@ impl<'a> Level<'a> {
     pub fn enter(&self, name: &OsStr) -> Level<'a> {
         let decided = self.decided(name);
         let hides = decided.is_some_and(Decided::hides_real);
-        Level { view: self.view, path: self.path.join(name), decided: decided.map(|decided| &decided.children), shows_real: self.shows_real && !hides, hidden_since_us: self.hidden_since(name) }
+        Level {
+            view: self.view,
+            path: self.path.join(name),
+            decided: decided.map(|decided| &decided.children),
+            shows_real: self.shows_real && !hides,
+            hidden_since_us: self.hidden_since(name),
+        }
     }
 
     /// A level under `name` in which nothing exists, to compare a directory with its absence.
     fn nothing_under(&self, name: &OsStr) -> Level<'a> {
-        Level { view: self.view, path: self.path.join(name), decided: None, shows_real: false, hidden_since_us: self.hidden_since(name) }
+        Level {
+            view: self.view,
+            path: self.path.join(name),
+            decided: None,
+            shows_real: false,
+            hidden_since_us: self.hidden_since(name),
+        }
     }
 
     /// When the oldest step that hid the real directory at `name` started. `None` when the
     /// real directory still shows through there.
     fn hidden_since(&self, name: &OsStr) -> Option<u64> {
-        let own = self.decided(name).filter(|decided| decided.hides_real()).map(|decided| decided.since_us);
+        let own = self
+            .decided(name)
+            .filter(|decided| decided.hides_real())
+            .map(|decided| decided.since_us);
         match (self.hidden_since_us, own) {
             (Some(above), Some(own)) => Some(above.min(own)),
             (above, own) => above.or(own),
@@ -392,7 +547,11 @@ impl Change {
         match (&self.before, &self.after) {
             (None, _) => 'A',
             (_, None) => 'D',
-            (Some(before), Some(after)) if std::mem::discriminant(&before.kind) != std::mem::discriminant(&after.kind) => 'T',
+            (Some(before), Some(after))
+                if std::mem::discriminant(&before.kind) != std::mem::discriminant(&after.kind) =>
+            {
+                'T'
+            }
             _ => 'M',
         }
     }
@@ -402,7 +561,8 @@ impl Change {
 /// contains. Both views must be of the same real directory.
 pub fn changes(before: &View, after: &View) -> Result<Vec<Change>> {
     let mut found = Vec::new();
-    compare(&before.top(), &after.top(), &mut found).context(|| format!("comparing two states of {}", after.root.display()))?;
+    compare(&before.top(), &after.top(), &mut found)
+        .context(|| format!("comparing two states of {}", after.root.display()))?;
     Ok(found)
 }
 
@@ -414,9 +574,17 @@ fn compare(before: &Level, after: &Level, found: &mut Vec<Change>) -> io::Result
             (Some(old), Some(new)) => !old.same_as(new)?,
             _ => true,
         };
-        let (old_is_dir, new_is_dir) = (old.as_ref().is_some_and(Node::is_dir), new.as_ref().is_some_and(Node::is_dir));
+        let (old_is_dir, new_is_dir) = (
+            old.as_ref().is_some_and(Node::is_dir),
+            new.as_ref().is_some_and(Node::is_dir),
+        );
         if differs {
-            found.push(Change { path: after.path.join(&name), before: old, after: new, hidden_since_us: after.hidden_since(&name) });
+            found.push(Change {
+                path: after.path.join(&name),
+                before: old,
+                after: new,
+                hidden_since_us: after.hidden_since(&name),
+            });
         }
         // What is inside a directory that exists on one side only differs as well.
         let (inside_before, inside_after) = match (old_is_dir, new_is_dir) {
@@ -460,7 +628,10 @@ pub(crate) mod tests {
 
         /// Adds a layer whose step started at `started_us`. `build` fills the layer's directory.
         pub fn layer(&mut self, started_us: u64, build: impl FnOnce(&Path)) {
-            let layer = self.dir.path().join(format!("layer-{}", self.view.layers.len()));
+            let layer = self
+                .dir
+                .path()
+                .join(format!("layer-{}", self.view.layers.len()));
             fs::create_dir(&layer).unwrap();
             build(&layer);
             let manifest = layer::scan(&layer).unwrap();
@@ -473,7 +644,10 @@ pub(crate) mod tests {
 
         /// The changes as `letter path` lines.
         pub fn summary(&self) -> Vec<String> {
-            self.changes().iter().map(|change| format!("{} {}", change.letter(), change.path.display())).collect()
+            self.changes()
+                .iter()
+                .map(|change| format!("{} {}", change.letter(), change.path.display()))
+                .collect()
         }
     }
 
@@ -495,14 +669,22 @@ pub(crate) mod tests {
 
     #[test]
     fn added_modified_and_deleted_paths() {
-        let mut fixture = Fixture::new(&[("keep.txt", "same"), ("edit.txt", "old"), ("gone.txt", "bye"), ("src/main.rs", "fn main() {}")]);
+        let mut fixture = Fixture::new(&[
+            ("keep.txt", "same"),
+            ("edit.txt", "old"),
+            ("gone.txt", "bye"),
+            ("src/main.rs", "fn main() {}"),
+        ]);
         fixture.layer(100, |layer| {
             put(&layer.join("edit.txt"), "new");
             put(&layer.join("new.txt"), "hi");
             put(&layer.join("src/lib.rs"), "pub fn f() {}");
             whiteout(&layer.join("gone.txt"));
         });
-        assert_eq!(fixture.summary(), ["M edit.txt", "D gone.txt", "A new.txt", "A src/lib.rs"]);
+        assert_eq!(
+            fixture.summary(),
+            ["M edit.txt", "D gone.txt", "A new.txt", "A src/lib.rs"]
+        );
     }
 
     #[test]
@@ -525,25 +707,47 @@ pub(crate) mod tests {
         });
         let changes = fixture.changes();
         assert_eq!(changes.len(), 1);
-        assert_eq!((changes[0].letter(), changes[0].after.as_ref().unwrap().mode), ('M', 0o755));
+        assert_eq!(
+            (changes[0].letter(), changes[0].after.as_ref().unwrap().mode),
+            ('M', 0o755)
+        );
     }
 
     #[test]
     fn deleting_a_directory_deletes_what_is_in_it() {
-        let mut fixture = Fixture::new(&[("docs/a.md", "a"), ("docs/deep/b.md", "b"), ("src/x.rs", "x")]);
+        let mut fixture = Fixture::new(&[
+            ("docs/a.md", "a"),
+            ("docs/deep/b.md", "b"),
+            ("src/x.rs", "x"),
+        ]);
         fixture.layer(100, |layer| whiteout(&layer.join("docs")));
-        assert_eq!(fixture.summary(), ["D docs", "D docs/a.md", "D docs/deep", "D docs/deep/b.md"]);
+        assert_eq!(
+            fixture.summary(),
+            ["D docs", "D docs/a.md", "D docs/deep", "D docs/deep/b.md"]
+        );
     }
 
     #[test]
     fn an_opaque_directory_hides_the_real_one() {
-        let mut fixture = Fixture::new(&[("out/stale.o", "old"), ("out/same.o", "same"), ("out/sub/deep.o", "deep")]);
+        let mut fixture = Fixture::new(&[
+            ("out/stale.o", "old"),
+            ("out/same.o", "same"),
+            ("out/sub/deep.o", "deep"),
+        ]);
         fixture.layer(100, |layer| {
             opaque(&layer.join("out"));
             put(&layer.join("out/same.o"), "same");
             put(&layer.join("out/fresh.o"), "new");
         });
-        assert_eq!(fixture.summary(), ["A out/fresh.o", "D out/stale.o", "D out/sub", "D out/sub/deep.o"]);
+        assert_eq!(
+            fixture.summary(),
+            [
+                "A out/fresh.o",
+                "D out/stale.o",
+                "D out/sub",
+                "D out/sub/deep.o"
+            ]
+        );
     }
 
     #[test]
@@ -554,12 +758,25 @@ pub(crate) mod tests {
             put(&layer.join("was-file/now.txt"), "n");
             put(&layer.join("was-dir"), "now a file");
         });
-        assert_eq!(fixture.summary(), ["T was-dir", "D was-dir/inner.txt", "T was-file", "A was-file/now.txt"]);
+        assert_eq!(
+            fixture.summary(),
+            [
+                "T was-dir",
+                "D was-dir/inner.txt",
+                "T was-file",
+                "A was-file/now.txt"
+            ]
+        );
     }
 
     #[test]
     fn newer_layers_decide_over_older_ones() {
-        let mut fixture = Fixture::new(&[("a.txt", "real"), ("b.txt", "real"), ("d/x", "x"), ("d/y", "y")]);
+        let mut fixture = Fixture::new(&[
+            ("a.txt", "real"),
+            ("b.txt", "real"),
+            ("d/x", "x"),
+            ("d/y", "y"),
+        ]);
         fixture.layer(100, |layer| {
             put(&layer.join("a.txt"), "first");
             put(&layer.join("temp.txt"), "short-lived");
@@ -576,7 +793,10 @@ pub(crate) mod tests {
         });
         assert_eq!(fixture.summary(), ["M a.txt", "D d/x", "D d/y", "A d/z"]);
         let a = &fixture.changes()[0];
-        assert_eq!(a.after.as_ref().unwrap().content().unwrap(), Some(Digest::of(b"second")));
+        assert_eq!(
+            a.after.as_ref().unwrap().content().unwrap(),
+            Some(Digest::of(b"second"))
+        );
     }
 
     #[test]
@@ -587,7 +807,10 @@ pub(crate) mod tests {
             put(&layer.join("src/d.rs"), "d");
             whiteout(&layer.join("src/a.rs"));
         });
-        assert_eq!(fixture.summary(), ["D src/a.rs", "A src/c.rs", "A src/d.rs"]);
+        assert_eq!(
+            fixture.summary(),
+            ["D src/a.rs", "A src/c.rs", "A src/d.rs"]
+        );
     }
 
     #[test]
@@ -605,7 +828,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_path_is_hidden_since_the_oldest_step_that_took_it_over() {
-        let mut fixture = Fixture::new(&[("a.txt", "real"), ("b.txt", "real"), ("d/x", "x"), ("e/keep", "k"), ("e/edit", "e")]);
+        let mut fixture = Fixture::new(&[
+            ("a.txt", "real"),
+            ("b.txt", "real"),
+            ("d/x", "x"),
+            ("e/keep", "k"),
+            ("e/edit", "e"),
+        ]);
         fixture.layer(100, |layer| {
             put(&layer.join("a.txt"), "first");
             whiteout(&layer.join("d"));
@@ -617,7 +846,11 @@ pub(crate) mod tests {
             put(&layer.join("d/x"), "back");
             whiteout(&layer.join("e"));
         });
-        let since: Vec<(String, Option<u64>)> = fixture.changes().iter().map(|change| (change.path.display().to_string(), change.hidden_since_us)).collect();
+        let since: Vec<(String, Option<u64>)> = fixture
+            .changes()
+            .iter()
+            .map(|change| (change.path.display().to_string(), change.hidden_since_us))
+            .collect();
         assert_eq!(
             since,
             [
@@ -638,7 +871,15 @@ pub(crate) mod tests {
     fn a_manifest_out_of_order_is_refused() {
         let fixture = Fixture::new(&[]);
         let mut view = View::base(&fixture.real());
-        let orphan = Manifest { items: vec![layer::Item { path: "missing/child".into(), mode: 0o644, what: What::Whiteout }] };
-        assert!(view.add(fixture.dir.path().join("nowhere"), &orphan, 1).is_none());
+        let orphan = Manifest {
+            items: vec![layer::Item {
+                path: "missing/child".into(),
+                mode: 0o644,
+                what: What::Whiteout,
+            }],
+        };
+        assert!(view
+            .add(fixture.dir.path().join("nowhere"), &orphan, 1)
+            .is_none());
     }
 }

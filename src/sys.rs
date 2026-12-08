@@ -17,15 +17,28 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 compile_error!("pirca supports Linux on x86_64 and aarch64 only");
 
 extern "C" {
     fn syscall(num: c_long, ...) -> c_long;
-    fn mount(src: *const c_char, target: *const c_char, fstype: *const c_char, flags: c_ulong, data: *const c_void) -> c_int;
+    fn mount(
+        src: *const c_char,
+        target: *const c_char,
+        fstype: *const c_char,
+        flags: c_ulong,
+        data: *const c_void,
+    ) -> c_int;
     fn umount2(target: *const c_char, flags: c_int) -> c_int;
     fn prctl(option: c_int, ...) -> c_int;
-    fn execvpe(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+    fn execvpe(
+        file: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int;
     fn _exit(code: c_int) -> !;
     fn wait4(pid: c_int, status: *mut c_int, options: c_int, rusage: *mut RawRusage) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
@@ -48,8 +61,19 @@ extern "C" {
     fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int;
     fn symlinkat(points_to: *const c_char, dirfd: c_int, path: *const c_char) -> c_int;
     fn syncfs(fd: c_int) -> c_int;
-    fn lgetxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize) -> isize;
-    fn lsetxattr(path: *const c_char, name: *const c_char, value: *const c_void, size: usize, flags: c_int) -> c_int;
+    fn lgetxattr(
+        path: *const c_char,
+        name: *const c_char,
+        value: *mut c_void,
+        size: usize,
+    ) -> isize;
+    fn lsetxattr(
+        path: *const c_char,
+        name: *const c_char,
+        value: *const c_void,
+        size: usize,
+        flags: c_int,
+    ) -> c_int;
     fn lremovexattr(path: *const c_char, name: *const c_char) -> c_int;
     fn llistxattr(path: *const c_char, list: *mut c_char, size: usize) -> isize;
     fn utimensat(dirfd: c_int, path: *const c_char, times: *const Timespec, flags: c_int) -> c_int;
@@ -78,11 +102,13 @@ fn cvt_long(ret: c_long) -> io::Result<c_long> {
 }
 
 fn cstr(path: &Path) -> io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
 }
 
 fn cname(text: &str) -> io::Result<CString> {
-    CString::new(text).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string contains a NUL byte"))
+    CString::new(text)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string contains a NUL byte"))
 }
 
 // ───────────────────────────── processes ─────────────────────────────
@@ -154,22 +180,42 @@ pub enum Fork {
 /// is only sound when the caller has a single thread, which `jail` verifies before calling.
 pub fn clone3(flags: u64) -> io::Result<Fork> {
     let mut pidfd: c_int = -1;
-    let args = CloneArgs { flags: flags | CLONE_PIDFD, pidfd: &mut pidfd as *mut c_int as u64, exit_signal: SIGCHLD as u64, ..CloneArgs::default() };
+    let args = CloneArgs {
+        flags: flags | CLONE_PIDFD,
+        pidfd: &mut pidfd as *mut c_int as u64,
+        exit_signal: SIGCHLD as u64,
+        ..CloneArgs::default()
+    };
     // SAFETY: `args` and `pidfd` outlive the call, and no stack is passed, so the child returns
     // here on a copy of this stack exactly as `fork` would.
-    let ret = unsafe { syscall(SYS_CLONE3, &args as *const CloneArgs, std::mem::size_of::<CloneArgs>()) };
+    let ret = unsafe {
+        syscall(
+            SYS_CLONE3,
+            &args as *const CloneArgs,
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
     match cvt_long(ret)? {
         0 => Ok(Fork::Child),
         // SAFETY: the kernel stored a new descriptor that nothing else owns.
-        pid => Ok(Fork::Parent { pid: Pid(pid as i32), pidfd: unsafe { OwnedFd::from_raw_fd(pidfd) } }),
+        pid => Ok(Fork::Parent {
+            pid: Pid(pid as i32),
+            pidfd: unsafe { OwnedFd::from_raw_fd(pidfd) },
+        }),
     }
 }
 
 /// Replaces the process image, searching `PATH` from `env` for `file`. Returns only on failure.
 pub fn exec_command(file: &str, argv: &[String], env: &[(String, String)]) -> io::Error {
     let build = || -> io::Result<(CString, Vec<CString>, Vec<CString>)> {
-        let args = argv.iter().map(|arg| cname(arg)).collect::<io::Result<Vec<_>>>()?;
-        let vars = env.iter().map(|(name, value)| cname(&format!("{name}={value}"))).collect::<io::Result<Vec<_>>>()?;
+        let args = argv
+            .iter()
+            .map(|arg| cname(arg))
+            .collect::<io::Result<Vec<_>>>()?;
+        let vars = env
+            .iter()
+            .map(|(name, value)| cname(&format!("{name}={value}")))
+            .collect::<io::Result<Vec<_>>>()?;
         Ok((cname(file)?, args, vars))
     };
     let (file, args, vars) = match build() {
@@ -237,7 +283,14 @@ pub fn wait4_pid(pid: Pid, nohang: bool) -> io::Result<Option<(WaitStatus, Rusag
     let mut raw = RawRusage::default();
     loop {
         // SAFETY: both out pointers refer to live locals.
-        let ret = unsafe { wait4(pid.0, &mut status, if nohang { WNOHANG } else { 0 }, &mut raw) };
+        let ret = unsafe {
+            wait4(
+                pid.0,
+                &mut status,
+                if nohang { WNOHANG } else { 0 },
+                &mut raw,
+            )
+        };
         match cvt(ret) {
             Ok(0) => return Ok(None),
             Ok(_) => break,
@@ -292,7 +345,16 @@ pub fn can_change_dir(path: &Path) -> io::Result<()> {
     const WRITE_AND_SEARCH: c_int = 2 | 1;
     let path = cstr(path)?;
     // SAFETY: the pointer is a NUL-terminated string that outlives the call.
-    cvt_long(unsafe { syscall(SYS_FACCESSAT2, AT_FDCWD, path.as_ptr(), WRITE_AND_SEARCH, AT_EACCESS) }).map(drop)
+    cvt_long(unsafe {
+        syscall(
+            SYS_FACCESSAT2,
+            AT_FDCWD,
+            path.as_ptr(),
+            WRITE_AND_SEARCH,
+            AT_EACCESS,
+        )
+    })
+    .map(drop)
 }
 
 pub fn uid() -> u32 {
@@ -333,19 +395,46 @@ const PR_SET_NO_NEW_PRIVS: c_int = 38;
 /// Asks the kernel to send `sig` to this process when its parent dies.
 pub fn set_parent_death_signal(sig: i32) -> io::Result<()> {
     // SAFETY: the option takes one integer argument.
-    cvt(unsafe { prctl(PR_SET_PDEATHSIG, sig as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) }).map(drop)
+    cvt(unsafe {
+        prctl(
+            PR_SET_PDEATHSIG,
+            sig as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })
+    .map(drop)
 }
 
 /// Makes privilege gain through `execve` impossible for this process and its descendants.
 pub fn set_no_new_privs() -> io::Result<()> {
     // SAFETY: the option takes one integer argument.
-    cvt(unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) }).map(drop)
+    cvt(unsafe {
+        prctl(
+            PR_SET_NO_NEW_PRIVS,
+            1 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })
+    .map(drop)
 }
 
 /// Controls whether other processes of the same user may attach to or inspect this one.
 pub fn set_dumpable(dumpable: bool) -> io::Result<()> {
     // SAFETY: the option takes one integer argument.
-    cvt(unsafe { prctl(PR_SET_DUMPABLE, dumpable as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) }).map(drop)
+    cvt(unsafe {
+        prctl(
+            PR_SET_DUMPABLE,
+            dumpable as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })
+    .map(drop)
 }
 
 /// Gives up every capability of the calling process, for good: neither it nor anything it
@@ -381,7 +470,16 @@ pub fn drop_capabilities() -> io::Result<()> {
 
     for capability in 0..64 as c_ulong {
         // SAFETY: the option takes one integer argument.
-        if unsafe { prctl(PR_CAPBSET_DROP, capability, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) } != 0 {
+        if unsafe {
+            prctl(
+                PR_CAPBSET_DROP,
+                capability,
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        } != 0
+        {
             let error = io::Error::last_os_error();
             // The kernel says this for a number past the last capability it has.
             if error.raw_os_error() == Some(EINVAL) {
@@ -391,9 +489,24 @@ pub fn drop_capabilities() -> io::Result<()> {
         }
     }
     // SAFETY: the option takes integer arguments.
-    cvt(unsafe { prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) })?;
-    let header = Header { version: VERSION_3, pid: 0 };
-    let none = [Sets { effective: 0, permitted: 0, inheritable: 0 }; 2];
+    cvt(unsafe {
+        prctl(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_CLEAR_ALL,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })?;
+    let header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let none = [Sets {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
     // SAFETY: both pointers refer to live values of the layout this version of the call reads.
     cvt_long(unsafe { syscall(SYS_CAPSET, &header as *const Header, none.as_ptr()) }).map(drop)
 }
@@ -418,7 +531,10 @@ pub fn lower_resource_limit(resource: Resource, limit: u64) -> io::Result<()> {
     // SAFETY: the pointer refers to a live local of the layout the kernel expects.
     cvt(unsafe { getrlimit(resource as c_int, &mut current) })?;
     let value = limit.min(current.hard);
-    let wanted = RawRlimit { soft: value, hard: value };
+    let wanted = RawRlimit {
+        soft: value,
+        hard: value,
+    };
     // SAFETY: as above.
     cvt(unsafe { setrlimit(resource as c_int, &wanted) }).map(drop)
 }
@@ -460,7 +576,10 @@ pub fn take_stdout() -> io::Result<OwnedFd> {
 /// on, in order; the flag says whether a later `execve` keeps them. Every other descriptor is
 /// closed, so nothing the parent had open can leak into the command. Returns handles for the
 /// extras at their new numbers.
-pub fn rebuild_fd_table(stdio: [Option<OwnedFd>; 3], extra: Vec<(OwnedFd, bool)>) -> io::Result<Vec<OwnedFd>> {
+pub fn rebuild_fd_table(
+    stdio: [Option<OwnedFd>; 3],
+    extra: Vec<(OwnedFd, bool)>,
+) -> io::Result<Vec<OwnedFd>> {
     const ABOVE_TARGETS: RawFd = 64;
     const O_CLOEXEC: c_int = 0o2000000;
     use std::os::fd::{AsFd, IntoRawFd};
@@ -484,7 +603,13 @@ pub fn rebuild_fd_table(stdio: [Option<OwnedFd>; 3], extra: Vec<(OwnedFd, bool)>
     for (index, (fd, inheritable)) in parked_extra.iter().enumerate() {
         let target = 3 + index as RawFd;
         // SAFETY: `dup3` takes no pointers, and the new descriptor is owned by the handle below.
-        cvt(unsafe { dup3(fd.as_raw_fd(), target, if *inheritable { 0 } else { O_CLOEXEC }) })?;
+        cvt(unsafe {
+            dup3(
+                fd.as_raw_fd(),
+                target,
+                if *inheritable { 0 } else { O_CLOEXEC },
+            )
+        })?;
         placed.push(unsafe { OwnedFd::from_raw_fd(target) });
     }
     // The parked copies are closed by number below, so their handles must not close them again.
@@ -503,13 +628,18 @@ pub fn rebuild_fd_table(stdio: [Option<OwnedFd>; 3], extra: Vec<(OwnedFd, bool)>
 fn close_from(first: RawFd) -> io::Result<()> {
     // SAFETY: `close_range` takes no pointers. Callers run it in a forked child that owns no
     // Rust handles above `first`.
-    cvt_long(unsafe { syscall(SYS_CLOSE_RANGE, first as c_uint, c_uint::MAX, 0 as c_uint) }).map(drop)
+    cvt_long(unsafe { syscall(SYS_CLOSE_RANGE, first as c_uint, c_uint::MAX, 0 as c_uint) })
+        .map(drop)
 }
 
 pub fn set_nonblocking(fd: BorrowedFd, nonblocking: bool) -> io::Result<()> {
     // SAFETY: both commands take integer arguments only.
     let flags = cvt(unsafe { fcntl(fd.as_raw_fd(), F_GETFL) })?;
-    let wanted = if nonblocking { flags | O_NONBLOCK } else { flags & !O_NONBLOCK };
+    let wanted = if nonblocking {
+        flags | O_NONBLOCK
+    } else {
+        flags & !O_NONBLOCK
+    };
     cvt(unsafe { fcntl(fd.as_raw_fd(), F_SETFL, wanted) }).map(drop)
 }
 
@@ -546,7 +676,11 @@ impl PollFd {
     /// Watches `fd` for input. A negative number is ignored by the kernel, which lets a caller
     /// keep a fixed array and switch entries off.
     pub fn readable(fd: RawFd) -> PollFd {
-        PollFd { fd, events: POLLIN, revents: 0 }
+        PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        }
     }
 
     pub fn disable(&mut self) {
@@ -617,7 +751,11 @@ impl SigSet {
 
 /// The signals that ask a process to stop.
 pub fn stop_signals() -> SigSet {
-    SigSet::empty().with(SIGINT).with(SIGTERM).with(SIGHUP).with(SIGQUIT)
+    SigSet::empty()
+        .with(SIGINT)
+        .with(SIGTERM)
+        .with(SIGHUP)
+        .with(SIGQUIT)
 }
 
 const SIG_BLOCK: c_int = 0;
@@ -666,7 +804,9 @@ pub fn signal_fd(set: &SigSet) -> io::Result<OwnedFd> {
 pub fn read_signal(fd: BorrowedFd) -> io::Result<Option<i32>> {
     let mut info = [0u8; 128];
     match read_some(fd, &mut info)? {
-        Some(128) => Ok(Some(i32::from_ne_bytes([info[0], info[1], info[2], info[3]]))),
+        Some(128) => Ok(Some(i32::from_ne_bytes([
+            info[0], info[1], info[2], info[3],
+        ]))),
         _ => Ok(None),
     }
 }
@@ -689,14 +829,29 @@ pub const MS_REC: u64 = 16384;
 pub const MS_PRIVATE: u64 = 1 << 18;
 const MNT_DETACH: c_int = 2;
 
-pub fn mount_fs(source: Option<&Path>, target: &Path, fstype: Option<&str>, flags: u64, data: Option<&str>) -> io::Result<()> {
+pub fn mount_fs(
+    source: Option<&Path>,
+    target: &Path,
+    fstype: Option<&str>,
+    flags: u64,
+    data: Option<&str>,
+) -> io::Result<()> {
     let source = source.map(cstr).transpose()?;
     let target = cstr(target)?;
     let fstype = fstype.map(cname).transpose()?;
     let data = data.map(cname).transpose()?;
     let ptr = |text: &Option<CString>| text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
     // SAFETY: every pointer is either null or a NUL-terminated string that outlives the call.
-    cvt(unsafe { mount(ptr(&source), target.as_ptr(), ptr(&fstype), flags as c_ulong, ptr(&data) as *const c_void) }).map(drop)
+    cvt(unsafe {
+        mount(
+            ptr(&source),
+            target.as_ptr(),
+            ptr(&fstype),
+            flags as c_ulong,
+            ptr(&data) as *const c_void,
+        )
+    })
+    .map(drop)
 }
 
 /// Detaches the mount at `target`. It disappears from the tree now and is freed when unused.
@@ -739,11 +894,24 @@ struct MountAttr {
 /// Unlike a remount, this only adds flags, so it cannot trip over flags that an unprivileged
 /// namespace is not allowed to clear.
 pub fn add_mount_attrs(location: BorrowedFd, attrs: u64, recursive: bool) -> io::Result<()> {
-    let attr = MountAttr { set: attrs, ..MountAttr::default() };
+    let attr = MountAttr {
+        set: attrs,
+        ..MountAttr::default()
+    };
     let flags = AT_EMPTY_PATH | if recursive { AT_RECURSIVE } else { 0 };
     // SAFETY: the path is a NUL-terminated string and the attribute struct has the layout and
     // size passed.
-    cvt_long(unsafe { syscall(SYS_MOUNT_SETATTR, location.as_raw_fd(), EMPTY, flags, &attr as *const MountAttr, std::mem::size_of::<MountAttr>()) }).map(drop)
+    cvt_long(unsafe {
+        syscall(
+            SYS_MOUNT_SETATTR,
+            location.as_raw_fd(),
+            EMPTY,
+            flags,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    })
+    .map(drop)
 }
 
 /// Opens `path` as a location: a descriptor that names a place in the file tree without
@@ -771,12 +939,28 @@ pub fn open_inside(root: BorrowedFd, path: &Path) -> io::Result<OwnedFd> {
     const RESOLVE_IN_ROOT: u64 = 0x10;
     const EAGAIN: i32 = 11;
     let relative = path.strip_prefix("/").unwrap_or(path);
-    let relative = cstr(if relative.as_os_str().is_empty() { Path::new(".") } else { relative })?;
-    let how = OpenHow { flags: (O_PATH | O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_IN_ROOT };
+    let relative = cstr(if relative.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        relative
+    })?;
+    let how = OpenHow {
+        flags: (O_PATH | O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT,
+    };
     let mut attempts = 0;
     loop {
         // SAFETY: the path is NUL terminated and `how` has the layout and size passed.
-        let fd = unsafe { syscall(SYS_OPENAT2, root.as_raw_fd(), relative.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+        let fd = unsafe {
+            syscall(
+                SYS_OPENAT2,
+                root.as_raw_fd(),
+                relative.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
         if fd >= 0 {
             // SAFETY: the kernel just returned this descriptor and nothing else owns it.
             return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
@@ -791,7 +975,8 @@ pub fn open_inside(root: BorrowedFd, path: &Path) -> io::Result<OwnedFd> {
 }
 
 fn cname_of(name: &OsStr) -> io::Result<CString> {
-    CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains a NUL byte"))
+    CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains a NUL byte"))
 }
 
 /// Creates the directory `name` inside the directory `dir`.
@@ -808,7 +993,14 @@ pub fn make_file_at(dir: BorrowedFd, name: &OsStr) -> io::Result<()> {
     const O_EXCL: c_int = 0o200;
     let name = cname_of(name)?;
     // SAFETY: the name is a NUL-terminated string that outlives the call.
-    let fd = cvt(unsafe { openat(dir.as_raw_fd(), name.as_ptr(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644 as c_uint) })?;
+    let fd = cvt(unsafe {
+        openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+            0o644 as c_uint,
+        )
+    })?;
     // SAFETY: the kernel just returned this descriptor and nothing else owns it.
     drop(unsafe { OwnedFd::from_raw_fd(fd) });
     Ok(())
@@ -826,7 +1018,10 @@ pub fn make_symlink_at(points_to: &Path, dir: BorrowedFd, name: &OsStr) -> io::R
 /// the copy includes every mount below it. This is what a bind mount is made of.
 pub fn clone_mount(source: BorrowedFd, recursive: bool) -> io::Result<OwnedFd> {
     const OPEN_TREE_CLONE: c_uint = 1;
-    let flags = AT_EMPTY_PATH | OPEN_TREE_CLONE | O_CLOEXEC as c_uint | if recursive { AT_RECURSIVE } else { 0 };
+    let flags = AT_EMPTY_PATH
+        | OPEN_TREE_CLONE
+        | O_CLOEXEC as c_uint
+        | if recursive { AT_RECURSIVE } else { 0 };
     // SAFETY: the path is a NUL-terminated string.
     let fd = cvt_long(unsafe { syscall(SYS_OPEN_TREE, source.as_raw_fd(), EMPTY, flags) })?;
     // SAFETY: the kernel just returned this descriptor and nothing else owns it.
@@ -841,7 +1036,17 @@ pub fn attach_mount(mount: BorrowedFd, target: BorrowedFd) -> io::Result<()> {
     const MOVE_MOUNT_F_EMPTY_PATH: c_uint = 0x4;
     const MOVE_MOUNT_T_EMPTY_PATH: c_uint = 0x40;
     // SAFETY: both paths are NUL-terminated strings.
-    cvt_long(unsafe { syscall(SYS_MOVE_MOUNT, mount.as_raw_fd(), EMPTY, target.as_raw_fd(), EMPTY, MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) }).map(drop)
+    cvt_long(unsafe {
+        syscall(
+            SYS_MOVE_MOUNT,
+            mount.as_raw_fd(),
+            EMPTY,
+            target.as_raw_fd(),
+            EMPTY,
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    })
+    .map(drop)
 }
 
 // ───────────────────────────── files ─────────────────────────────
@@ -878,7 +1083,14 @@ pub fn get_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let name = cname(name)?;
     let mut value = vec![0u8; 256];
     // SAFETY: the buffer pointer and length describe a live, writable vector.
-    let n = unsafe { lgetxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr() as *mut c_void, value.len()) };
+    let n = unsafe {
+        lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr() as *mut c_void,
+            value.len(),
+        )
+    };
     if n < 0 {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
@@ -894,7 +1106,16 @@ pub fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let path = cstr(path)?;
     let name = cname(name)?;
     // SAFETY: the value pointer and length describe a live slice.
-    cvt(unsafe { lsetxattr(path.as_ptr(), name.as_ptr(), value.as_ptr() as *const c_void, value.len(), 0) }).map(drop)
+    cvt(unsafe {
+        lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr() as *const c_void,
+            value.len(),
+            0,
+        )
+    })
+    .map(drop)
 }
 
 pub fn remove_xattr(path: &Path, name: &str) -> io::Result<()> {
@@ -922,7 +1143,11 @@ pub fn list_xattrs(path: &Path) -> io::Result<Vec<String>> {
             _ => return Err(error),
         }
     }
-    Ok(list.split(|byte| *byte == 0).filter(|name| !name.is_empty()).map(|name| String::from_utf8_lossy(name).into_owned()).collect())
+    Ok(list
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
 }
 
 #[repr(C)]
@@ -937,9 +1162,16 @@ pub fn set_mtime(path: &Path, sec: i64, nsec: i64) -> io::Result<()> {
     const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
     const UTIME_OMIT: i64 = (1 << 30) - 2;
     let path = cstr(path)?;
-    let times = [Timespec { sec: 0, nsec: UTIME_OMIT }, Timespec { sec, nsec }];
+    let times = [
+        Timespec {
+            sec: 0,
+            nsec: UTIME_OMIT,
+        },
+        Timespec { sec, nsec },
+    ];
     // SAFETY: the path is NUL terminated and `times` is the two-element array the call expects.
-    cvt(unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) }).map(drop)
+    cvt(unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) })
+        .map(drop)
 }
 
 /// The clock the kernel stamps files with, in microseconds since the epoch.
@@ -974,7 +1206,16 @@ pub struct Termios {
 
 impl Termios {
     pub fn read(fd: BorrowedFd) -> io::Result<Termios> {
-        let mut termios = Termios { iflag: 0, oflag: 0, cflag: 0, lflag: 0, line: 0, cc: [0; 32], ispeed: 0, ospeed: 0 };
+        let mut termios = Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: 0,
+            line: 0,
+            cc: [0; 32],
+            ispeed: 0,
+            ospeed: 0,
+        };
         // SAFETY: the pointer refers to a live value of the layout libc expects.
         cvt(unsafe { tcgetattr(fd.as_raw_fd(), &mut termios) })?;
         Ok(termios)
@@ -1034,7 +1275,11 @@ pub fn loopback_up() -> io::Result<()> {
         flags: u16,
         pad: [u8; 22],
     }
-    let mut request = IfReq { name: [0; 16], flags: 0, pad: [0; 22] };
+    let mut request = IfReq {
+        name: [0; 16],
+        flags: 0,
+        pad: [0; 22],
+    };
     request.name[..2].copy_from_slice(b"lo");
     // SAFETY: `socket` returns a new descriptor we then own.
     let sock = unsafe { OwnedFd::from_raw_fd(cvt(socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0))?) };
@@ -1066,9 +1311,19 @@ struct SockFprog {
 /// can never be removed. `set_no_new_privs` must have been called first.
 pub fn install_seccomp_filter(program: &[SockFilter]) -> io::Result<()> {
     const SECCOMP_MODE_FILTER: c_ulong = 2;
-    let prog = SockFprog { len: program.len() as u16, filter: program.as_ptr() };
+    let prog = SockFprog {
+        len: program.len() as u16,
+        filter: program.as_ptr(),
+    };
     // SAFETY: `prog` points at a live slice of the kernel's layout, which the kernel copies.
-    cvt(unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const SockFprog) }).map(drop)
+    cvt(unsafe {
+        prctl(
+            PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            &prog as *const SockFprog,
+        )
+    })
+    .map(drop)
 }
 
 // ───────────────────────────── landlock ─────────────────────────────
@@ -1090,14 +1345,25 @@ struct LandlockPathBeneathAttr {
 pub fn landlock_abi() -> Option<u32> {
     const LANDLOCK_CREATE_RULESET_VERSION: c_uint = 1;
     // SAFETY: with the version flag the call takes a null attribute pointer and a zero size.
-    let ret = unsafe { syscall(SYS_LANDLOCK_CREATE_RULESET, std::ptr::null::<c_void>(), 0usize, LANDLOCK_CREATE_RULESET_VERSION) };
+    let ret = unsafe {
+        syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
     (ret > 0).then_some(ret as u32)
 }
 
 /// Creates a ruleset that will deny every access named in the three masks unless a rule allows it.
 /// The masks must only contain bits that the running kernel knows, see `landlock_abi`.
 pub fn landlock_create(handled_fs: u64, handled_net: u64, scoped: u64) -> io::Result<OwnedFd> {
-    let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net, scoped };
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: handled_fs,
+        handled_access_net: handled_net,
+        scoped,
+    };
     // Kernels before the network and scope fields existed reject a size they do not know, so
     // pass only as much of the struct as carries information.
     let size = if scoped != 0 {
@@ -1108,22 +1374,42 @@ pub fn landlock_create(handled_fs: u64, handled_net: u64, scoped: u64) -> io::Re
         8
     };
     // SAFETY: the pointer refers to a live struct at least `size` bytes long.
-    let fd = cvt_long(unsafe { syscall(SYS_LANDLOCK_CREATE_RULESET, &attr as *const LandlockRulesetAttr, size as usize, 0 as c_uint) })?;
+    let fd = cvt_long(unsafe {
+        syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            size as usize,
+            0 as c_uint,
+        )
+    })?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 /// Allows `access` on the directory tree (or file) that `parent` refers to.
 pub fn landlock_allow_path(ruleset: BorrowedFd, parent: BorrowedFd, access: u64) -> io::Result<()> {
     const LANDLOCK_RULE_PATH_BENEATH: c_int = 1;
-    let attr = LandlockPathBeneathAttr { allowed_access: access, parent_fd: parent.as_raw_fd() };
+    let attr = LandlockPathBeneathAttr {
+        allowed_access: access,
+        parent_fd: parent.as_raw_fd(),
+    };
     // SAFETY: the pointer refers to a live struct of the kernel's packed layout.
-    cvt_long(unsafe { syscall(SYS_LANDLOCK_ADD_RULE, ruleset.as_raw_fd(), LANDLOCK_RULE_PATH_BENEATH, &attr as *const LandlockPathBeneathAttr, 0 as c_uint) }).map(drop)
+    cvt_long(unsafe {
+        syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset.as_raw_fd(),
+            LANDLOCK_RULE_PATH_BENEATH,
+            &attr as *const LandlockPathBeneathAttr,
+            0 as c_uint,
+        )
+    })
+    .map(drop)
 }
 
 /// Applies the ruleset to this process and every descendant, permanently.
 pub fn landlock_restrict(ruleset: BorrowedFd) -> io::Result<()> {
     // SAFETY: the call takes a descriptor and a flags word.
-    cvt_long(unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0 as c_uint) }).map(drop)
+    cvt_long(unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset.as_raw_fd(), 0 as c_uint) })
+        .map(drop)
 }
 
 // ───────────────────────────── what `pirca selftest` tries ─────────────────────────────
@@ -1137,7 +1423,17 @@ pub fn landlock_restrict(ruleset: BorrowedFd) -> io::Result<()> {
 /// act on.
 pub fn call_with_zeros(number: u32) -> io::Result<i64> {
     // SAFETY: the arguments are integers. The kernel reads no memory through a null pointer.
-    cvt_long(unsafe { syscall(number as c_long, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize) })
+    cvt_long(unsafe {
+        syscall(
+            number as c_long,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    })
 }
 
 /// Tries to start a process in a new user namespace with `clone`, the call libc falls back
@@ -1150,7 +1446,16 @@ pub fn clone_into_user_namespace() -> io::Result<()> {
     const SIGCHLD: u64 = 17;
     // SAFETY: with no stack given, the child runs on a copy of this one, as after `fork`.
     // It makes one call that does not return.
-    let pid = unsafe { syscall(SYS_CLONE, (CLONE_NEWUSER | SIGCHLD) as usize, 0usize, 0usize, 0usize, 0usize) };
+    let pid = unsafe {
+        syscall(
+            SYS_CLONE,
+            (CLONE_NEWUSER | SIGCHLD) as usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
     match pid {
         0 => exit_now(0),
         pid if pid > 0 => {
@@ -1204,7 +1509,10 @@ pub fn call_through_the_32_bit_door() -> i64 {
 pub fn sha256_blocks(state: &mut [u32; 8], blocks: &[u8], round_constants: &[u32; 64]) -> bool {
     debug_assert!(blocks.len().is_multiple_of(64));
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("sse4.1") && std::arch::is_x86_feature_detected!("ssse3") {
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+        && std::arch::is_x86_feature_detected!("ssse3")
+    {
         // SAFETY: the CPU features the function is compiled for were just detected.
         unsafe { sha256_blocks_x86(state, blocks, round_constants) };
         return true;
@@ -1231,7 +1539,10 @@ unsafe fn sha256_blocks_x86(state: &mut [u32; 8], blocks: &[u8], k: &[u32; 64]) 
     unsafe {
         // The instructions want the state as two registers, (A B E F) and (C D G H).
         let abcd = _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr() as *const __m128i), 0xB1);
-        let efgh = _mm_shuffle_epi32(_mm_loadu_si128(state.as_ptr().add(4) as *const __m128i), 0x1B);
+        let efgh = _mm_shuffle_epi32(
+            _mm_loadu_si128(state.as_ptr().add(4) as *const __m128i),
+            0x1B,
+        );
         let mut abef = _mm_alignr_epi8(abcd, efgh, 8);
         let mut cdgh = _mm_blend_epi16(efgh, abcd, 0xF0);
         // Message words are big-endian in the input.
@@ -1241,16 +1552,25 @@ unsafe fn sha256_blocks_x86(state: &mut [u32; 8], blocks: &[u8], k: &[u32; 64]) 
             let (abef_before, cdgh_before) = (abef, cdgh);
             let mut w = [_mm_setzero_si128(); 4];
             for (group, slot) in w.iter_mut().enumerate() {
-                *slot = _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().add(16 * group) as *const __m128i), swap);
+                *slot = _mm_shuffle_epi8(
+                    _mm_loadu_si128(block.as_ptr().add(16 * group) as *const __m128i),
+                    swap,
+                );
             }
             for group in 0..16 {
                 let slot = group % 4;
                 if group >= 4 {
                     let partial = _mm_sha256msg1_epu32(w[slot], w[(slot + 1) % 4]);
-                    let partial = _mm_add_epi32(partial, _mm_alignr_epi8(w[(slot + 3) % 4], w[(slot + 2) % 4], 4));
+                    let partial = _mm_add_epi32(
+                        partial,
+                        _mm_alignr_epi8(w[(slot + 3) % 4], w[(slot + 2) % 4], 4),
+                    );
                     w[slot] = _mm_sha256msg2_epu32(partial, w[(slot + 3) % 4]);
                 }
-                let input = _mm_add_epi32(w[slot], _mm_loadu_si128(k.as_ptr().add(4 * group) as *const __m128i));
+                let input = _mm_add_epi32(
+                    w[slot],
+                    _mm_loadu_si128(k.as_ptr().add(4 * group) as *const __m128i),
+                );
                 // Each call does two rounds and returns the new (A B E F). The old one becomes
                 // the new (C D G H), which is why the registers swap roles.
                 cdgh = _mm_sha256rnds2_epu32(cdgh, abef, input);
@@ -1262,8 +1582,14 @@ unsafe fn sha256_blocks_x86(state: &mut [u32; 8], blocks: &[u8], k: &[u32; 64]) 
 
         let feba = _mm_shuffle_epi32(abef, 0x1B);
         let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
-        _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, _mm_blend_epi16(feba, dchg, 0xF0));
-        _mm_storeu_si128(state.as_mut_ptr().add(4) as *mut __m128i, _mm_alignr_epi8(dchg, feba, 8));
+        _mm_storeu_si128(
+            state.as_mut_ptr() as *mut __m128i,
+            _mm_blend_epi16(feba, dchg, 0xF0),
+        );
+        _mm_storeu_si128(
+            state.as_mut_ptr().add(4) as *mut __m128i,
+            _mm_alignr_epi8(dchg, feba, 8),
+        );
     }
 }
 
@@ -1286,7 +1612,11 @@ unsafe fn sha256_blocks_arm(state: &mut [u32; 8], blocks: &[u8], k: &[u32; 64]) 
             for group in 0..16 {
                 let slot = group % 4;
                 if group >= 4 {
-                    w[slot] = vsha256su1q_u32(vsha256su0q_u32(w[slot], w[(slot + 1) % 4]), w[(slot + 2) % 4], w[(slot + 3) % 4]);
+                    w[slot] = vsha256su1q_u32(
+                        vsha256su0q_u32(w[slot], w[(slot + 1) % 4]),
+                        w[(slot + 2) % 4],
+                        w[(slot + 3) % 4],
+                    );
                 }
                 let input = vaddq_u32(w[slot], vld1q_u32(k.as_ptr().add(4 * group)));
                 let abcd_old = abcd;

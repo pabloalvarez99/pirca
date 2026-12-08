@@ -84,7 +84,11 @@ impl Pen {
     fn plain(&mut self, ch: char) {
         if ch.is_control() {
             self.cell('^');
-            self.cell(if ch.is_ascii() { (ch as u8 ^ 0x40) as char } else { '?' });
+            self.cell(if ch.is_ascii() {
+                (ch as u8 ^ 0x40) as char
+            } else {
+                '?'
+            });
         } else {
             self.cell(ch);
         }
@@ -95,7 +99,12 @@ impl Pen {
 /// `continuation`. `cursor` is a byte offset into `text`.
 pub fn frame(prompt: &str, continuation: &str, text: &str, cursor: usize, width: usize) -> Frame {
     // Two columns is the least that holds any character.
-    let mut pen = Pen { out: String::new(), row: 0, col: 0, width: width.max(2) };
+    let mut pen = Pen {
+        out: String::new(),
+        row: 0,
+        col: 0,
+        width: width.max(2),
+    };
     pen.styled(prompt);
     let mut at = None;
     for (index, ch) in text.char_indices() {
@@ -110,7 +119,11 @@ pub fn frame(prompt: &str, continuation: &str, text: &str, cursor: usize, width:
         }
     }
     let end = pen.place();
-    Frame { bytes: pen.out, cursor: at.unwrap_or(end), end }
+    Frame {
+        bytes: pen.out,
+        cursor: at.unwrap_or(end),
+        end,
+    }
 }
 
 /// Remembers where the last frame left the cursor. That is all it takes to draw the next
@@ -163,14 +176,20 @@ mod tests {
 
     #[test]
     fn a_short_line_stands_after_its_prompt() {
-        assert_eq!(drawn("$ ", "echo hi", 7, 40), ("$ echo hi".to_string(), (0, 9)));
+        assert_eq!(
+            drawn("$ ", "echo hi", 7, 40),
+            ("$ echo hi".to_string(), (0, 9))
+        );
         assert_eq!(drawn("$ ", "echo hi", 0, 40).1, (0, 2));
         assert_eq!(drawn("$ ", "", 0, 40), ("$".to_string(), (0, 2)));
     }
 
     #[test]
     fn colour_in_the_prompt_takes_no_room() {
-        assert_eq!(drawn("\x1b[1;32mpirca\x1b[0m:3 $ ", "ls", 2, 40), ("pirca:3 $ ls".to_string(), (0, 12)));
+        assert_eq!(
+            drawn("\x1b[1;32mpirca\x1b[0m:3 $ ", "ls", 2, 40),
+            ("pirca:3 $ ls".to_string(), (0, 12))
+        );
     }
 
     #[test]
@@ -179,8 +198,15 @@ mod tests {
         assert_eq!(screen, "$ abcdef\nghijkl");
         assert_eq!(cursor, (1, 6));
         // A line that fills the row exactly puts the cursor at the start of the next one.
-        assert_eq!(drawn("$ ", "abcdef", 6, 8), ("$ abcdef".to_string(), (1, 0)));
-        assert_eq!(drawn("$ ", "abcdefg", 6, 8).1, (1, 0), "the cursor before a character that starts a row is on that row");
+        assert_eq!(
+            drawn("$ ", "abcdef", 6, 8),
+            ("$ abcdef".to_string(), (1, 0))
+        );
+        assert_eq!(
+            drawn("$ ", "abcdefg", 6, 8).1,
+            (1, 0),
+            "the cursor before a character that starts a row is on that row"
+        );
     }
 
     #[test]
@@ -188,7 +214,11 @@ mod tests {
         let (screen, cursor) = drawn("$ ", "abcde日本", 11, 8);
         assert_eq!(screen, "$ abcde\n日本");
         assert_eq!(cursor, (1, 4));
-        assert_eq!(drawn("", "e\u{0301}x", 3, 8).1, (0, 1), "an accent that combines takes no column");
+        assert_eq!(
+            drawn("", "e\u{0301}x", 3, 8).1,
+            (0, 1),
+            "an accent that combines takes no column"
+        );
     }
 
     #[test]
@@ -211,7 +241,19 @@ mod tests {
     /// screen exactly as drawing it on an empty screen does.
     #[test]
     fn drawing_over_an_old_frame_leaves_only_the_new_one() {
-        const PIECES: &[&str] = &["a", "bc", " ", "日", "ñ", "e\u{0301}", "\n", "long-word-", "🚀", "\t", "xyz "];
+        const PIECES: &[&str] = &[
+            "a",
+            "bc",
+            " ",
+            "日",
+            "ñ",
+            "e\u{0301}",
+            "\n",
+            "long-word-",
+            "🚀",
+            "\t",
+            "xyz ",
+        ];
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = |below: usize| {
             seed ^= seed << 13;
@@ -225,14 +267,27 @@ mod tests {
             let mut terminal = Vt::new(width, 400);
             for _ in 0..6 {
                 let text: String = (0..next(12)).map(|_| PIECES[next(PIECES.len())]).collect();
-                let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).filter(|index| !text[*index..].starts_with('\u{0301}')).chain([text.len()]).collect();
+                let boundaries: Vec<usize> = text
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .filter(|index| !text[*index..].starts_with('\u{0301}'))
+                    .chain([text.len()])
+                    .collect();
                 let cursor = boundaries[next(boundaries.len())];
                 let frame = frame("pirca:1 $ ", "> ", &text, cursor, width);
                 terminal.feed(screen.draw(&frame).as_bytes());
                 let mut clean = Vt::new(width, 400);
                 clean.feed(Screen::default().draw(&frame).as_bytes());
-                assert_eq!(terminal.screen(), clean.screen(), "{text:?} in {width} columns");
-                assert_eq!(terminal.cursor(), frame.cursor, "{text:?} at {cursor} in {width} columns");
+                assert_eq!(
+                    terminal.screen(),
+                    clean.screen(),
+                    "{text:?} in {width} columns"
+                );
+                assert_eq!(
+                    terminal.cursor(),
+                    frame.cursor,
+                    "{text:?} at {cursor} in {width} columns"
+                );
             }
         }
     }
@@ -242,8 +297,15 @@ mod tests {
         let mut terminal = Vt::new(10, 4);
         terminal.feed(b"one\r\ntwo\r\nthree\r\n");
         let mut screen = Screen::default();
-        terminal.feed(screen.draw(&frame("$ ", "> ", "aaaaaaaaaaaaaaaaaaaa", 20, 10)).as_bytes());
-        assert_eq!(terminal.lines(), ["three", "$ aaaaaaaa", "aaaaaaaaaa", "aa"]);
+        terminal.feed(
+            screen
+                .draw(&frame("$ ", "> ", "aaaaaaaaaaaaaaaaaaaa", 20, 10))
+                .as_bytes(),
+        );
+        assert_eq!(
+            terminal.lines(),
+            ["three", "$ aaaaaaaa", "aaaaaaaaaa", "aa"]
+        );
         terminal.feed(screen.draw(&frame("$ ", "> ", "b", 1, 10)).as_bytes());
         assert_eq!(terminal.lines(), ["three", "$ b", "", ""]);
         assert_eq!(terminal.cursor(), (1, 3));

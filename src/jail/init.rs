@@ -41,15 +41,31 @@ trait Stage<T> {
 
 impl<T> Stage<T> for io::Result<T> {
     fn stage(self, stage: &'static str, detail: impl FnOnce() -> String) -> Step<T> {
-        self.map_err(|error| Failure { stage, errno: error.raw_os_error().unwrap_or(0), detail: detail() })
+        self.map_err(|error| Failure {
+            stage,
+            errno: error.raw_os_error().unwrap_or(0),
+            detail: detail(),
+        })
     }
 }
 
 fn refuse<T>(stage: &'static str, detail: String) -> Step<T> {
-    Err(Failure { stage, errno: 0, detail })
+    Err(Failure {
+        stage,
+        errno: 0,
+        detail,
+    })
 }
 
-pub(super) fn main(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet, stdio: [Option<OwnedFd>; 3], side_channel: Option<OwnedFd>, report: OwnedFd) -> ! {
+pub(super) fn main(
+    spec: &Spec,
+    exec: &Exec,
+    identity: Identity,
+    command_mask: sys::SigSet,
+    stdio: [Option<OwnedFd>; 3],
+    side_channel: Option<OwnedFd>,
+    report: OwnedFd,
+) -> ! {
     let mut extra = Vec::new();
     if let Some(side_channel) = side_channel {
         extra.push((side_channel, true));
@@ -57,7 +73,9 @@ pub(super) fn main(spec: &Spec, exec: &Exec, identity: Identity, command_mask: s
     extra.push((report, false));
     // From here on, the only descriptors open are the three standard streams, the side channel
     // on 3 when there is one, and the report pipe.
-    let Ok(mut placed) = sys::rebuild_fd_table(stdio, extra) else { sys::exit_now(125) };
+    let Ok(mut placed) = sys::rebuild_fd_table(stdio, extra) else {
+        sys::exit_now(125)
+    };
     let mut report = fs::File::from(placed.pop().expect("the report pipe was placed"));
 
     let code = match enter(spec, exec, identity, command_mask, &mut report) {
@@ -96,32 +114,54 @@ fn tell(report: &mut fs::File, line: &str) {
 }
 
 fn write_failure(report: &mut fs::File, failure: &Failure) {
-    tell(report, &format!("E\t{}\t{}\t{}", failure.stage, failure.errno, failure.detail.replace('\t', " ")));
+    tell(
+        report,
+        &format!(
+            "E\t{}\t{}\t{}",
+            failure.stage,
+            failure.errno,
+            failure.detail.replace('\t', " ")
+        ),
+    );
 }
 
-fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet, report: &mut fs::File) -> Step<sys::WaitStatus> {
+fn enter(
+    spec: &Spec,
+    exec: &Exec,
+    identity: Identity,
+    command_mask: sys::SigSet,
+    report: &mut fs::File,
+) -> Step<sys::WaitStatus> {
     // If pirca dies, the kernel kills init, and with init everything else in the jail.
     sys::set_parent_death_signal(sys::SIGKILL).stage("init", || "parent death signal".into())?;
 
     // One uid and one gid exist inside: the caller's own. Files keep their owner, and there is
     // no id to switch to.
     fs::write("/proc/self/setgroups", "deny").stage("identity", || "setgroups".into())?;
-    fs::write("/proc/self/uid_map", format!("{0} {0} 1", identity.uid)).stage("identity", || "uid_map".into())?;
-    fs::write("/proc/self/gid_map", format!("{0} {0} 1", identity.gid)).stage("identity", || "gid_map".into())?;
+    fs::write("/proc/self/uid_map", format!("{0} {0} 1", identity.uid))
+        .stage("identity", || "uid_map".into())?;
+    fs::write("/proc/self/gid_map", format!("{0} {0} 1", identity.gid))
+        .stage("identity", || "gid_map".into())?;
 
     sys::set_hostname(&spec.hostname).stage("hostname", || spec.hostname.clone())?;
     build_root(spec)?;
     // The rules are made here, on the root as the command will see it. They come into force
     // in the command's own process: init is done with the file system.
-    let fence = fence::raise(spec).map_err(|refused| Failure { stage: "landlock", errno: refused.error.raw_os_error().unwrap_or(0), detail: refused.place })?;
+    let fence = fence::raise(spec).map_err(|refused| Failure {
+        stage: "landlock",
+        errno: refused.error.raw_os_error().unwrap_or(0),
+        detail: refused.place,
+    })?;
     std::env::set_current_dir(&exec.cwd).stage("cwd", || exec.cwd.display().to_string())?;
     if spec.network == Network::Isolated {
         sys::loopback_up().stage("loopback", String::new)?;
     }
 
     sys::set_no_new_privs().stage("limits", || "no_new_privs".into())?;
-    sys::lower_resource_limit(sys::Resource::Processes, spec.limits.processes).stage("limits", || "processes".into())?;
-    sys::lower_resource_limit(sys::Resource::CoreFileBytes, 0).stage("limits", || "core files".into())?;
+    sys::lower_resource_limit(sys::Resource::Processes, spec.limits.processes)
+        .stage("limits", || "processes".into())?;
+    sys::lower_resource_limit(sys::Resource::CoreFileBytes, 0)
+        .stage("limits", || "core files".into())?;
     // The command has the same uid as init. This keeps it from attaching to init or reading
     // its memory.
     sys::set_dumpable(false).stage("limits", || "dumpable".into())?;
@@ -162,7 +202,9 @@ fn start_command(exec: &Exec, command_mask: sys::SigSet, fence: Option<&Fence>) 
         // reader of its output goes away.
         sys::reset_signal(sys::SIGPIPE);
         if let Some(fence) = fence {
-            fence.close().stage("landlock", || "putting the rules in force".into())?;
+            fence
+                .close()
+                .stage("landlock", || "putting the rules in force".into())?;
         }
         if !crash::fault("no-filter") {
             sys::install_seccomp_filter(&seccomp::filter()).stage("seccomp", String::new)?;
@@ -174,10 +216,18 @@ fn start_command(exec: &Exec, command_mask: sys::SigSet, fence: Option<&Fence>) 
     }
     // `execvpe` searches the PATH of the calling process, so the jail's PATH has to be this
     // process's PATH for a moment.
-    let path = exec.env.iter().find(|(name, _)| name == "PATH").map_or("/usr/bin:/bin", |(_, value)| value.as_str());
+    let path = exec
+        .env
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map_or("/usr/bin:/bin", |(_, value)| value.as_str());
     std::env::set_var("PATH", path);
     let error = sys::exec_command(&exec.argv[0], &exec.argv, &exec.env);
-    Failure { stage: "exec", errno: error.raw_os_error().unwrap_or(0), detail: exec.argv[0].clone() }
+    Failure {
+        stage: "exec",
+        errno: error.raw_os_error().unwrap_or(0),
+        detail: exec.argv[0].clone(),
+    }
 }
 
 /// Init's whole life after setup: reap whatever dies, pass a request to stop on to everyone, and
@@ -186,7 +236,9 @@ fn wait_for(command: sys::Pid, signals: &OwnedFd) -> Step<sys::WaitStatus> {
     let mut fds = [sys::PollFd::readable(signals.as_raw_fd())];
     loop {
         sys::poll_fds(&mut fds, -1).stage("init", || "poll".into())?;
-        while let Some(signal) = sys::read_signal(signals.as_fd()).stage("init", || "signal".into())? {
+        while let Some(signal) =
+            sys::read_signal(signals.as_fd()).stage("init", || "signal".into())?
+        {
             if signal == sys::SIGTERM {
                 sys::send_signal(sys::Pid::EVERYONE, sys::SIGTERM).ok();
             }
@@ -242,7 +294,10 @@ impl Scope {
         }
         let mut at = self.open(Path::new("/"))?;
         let mut walked = PathBuf::new();
-        let mut parts = path.components().filter(|part| matches!(part, Component::Normal(_))).peekable();
+        let mut parts = path
+            .components()
+            .filter(|part| matches!(part, Component::Normal(_)))
+            .peekable();
         while let Some(part) = parts.next() {
             walked.push(part);
             let next = match self.open(&walked) {
@@ -266,7 +321,10 @@ impl Scope {
     /// Creates a symbolic link. A link that is already there is left as it is.
     fn make_symlink(&self, path: &Path, points_to: &Path) -> io::Result<()> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a link needs a name"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a link needs a name",
+            ));
         };
         let parent = self.make_dir(parent)?;
         match sys::make_symlink_at(points_to, parent.as_fd(), name) {
@@ -305,29 +363,60 @@ fn mount_new(fstype: &str, flags: u64, data: Option<&str>, target: &OwnedFd) -> 
 /// Assemble the new root from it. Then pivot into the new root and detach the host tree.
 fn build_root(spec: &Spec) -> Step<()> {
     // Nothing mounted from here on may propagate back to the host's mount namespace.
-    sys::mount_fs(None, Path::new("/"), None, sys::MS_REC | sys::MS_PRIVATE, None).stage("root", || "make mounts private".into())?;
+    sys::mount_fs(
+        None,
+        Path::new("/"),
+        None,
+        sys::MS_REC | sys::MS_PRIVATE,
+        None,
+    )
+    .stage("root", || "make mounts private".into())?;
 
     let scratch = ["/tmp", "/var/tmp", "/mnt", "/run", "/usr"]
         .iter()
         .map(Path::new)
         .find(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
-        .ok_or(Failure { stage: "root", errno: 0, detail: "no directory to assemble the root in".into() })?;
-    sys::mount_fs(Some(Path::new("tmpfs")), scratch, Some("tmpfs"), sys::MS_NOSUID | sys::MS_NODEV, Some("mode=0755,size=16m")).stage("root", || "scratch tmpfs".into())?;
+        .ok_or(Failure {
+            stage: "root",
+            errno: 0,
+            detail: "no directory to assemble the root in".into(),
+        })?;
+    sys::mount_fs(
+        Some(Path::new("tmpfs")),
+        scratch,
+        Some("tmpfs"),
+        sys::MS_NOSUID | sys::MS_NODEV,
+        Some("mode=0755,size=16m"),
+    )
+    .stage("root", || "scratch tmpfs".into())?;
     for name in ["newroot", "oldroot", "stage", "parts"] {
         fs::create_dir(scratch.join(name)).stage("root", || name.into())?;
     }
     let new_root = scratch.join("newroot");
-    sys::mount_fs(Some(&new_root), &new_root, None, sys::MS_BIND | sys::MS_REC, None).stage("root", || "bind the new root".into())?;
-    sys::pivot_root(scratch, &scratch.join("oldroot")).stage("root", || "pivot into the scratch tmpfs".into())?;
+    sys::mount_fs(
+        Some(&new_root),
+        &new_root,
+        None,
+        sys::MS_BIND | sys::MS_REC,
+        None,
+    )
+    .stage("root", || "bind the new root".into())?;
+    sys::pivot_root(scratch, &scratch.join("oldroot"))
+        .stage("root", || "pivot into the scratch tmpfs".into())?;
     std::env::set_current_dir("/").stage("root", || "chdir".into())?;
 
     {
-        let assembly = Assembly { host: Scope::at(OLD).stage("root", || OLD.into())?, jail: Scope::at(NEW).stage("root", || NEW.into())?, network: spec.network };
+        let assembly = Assembly {
+            host: Scope::at(OLD).stage("root", || OLD.into())?,
+            jail: Scope::at(NEW).stage("root", || NEW.into())?,
+            network: spec.network,
+        };
         for (index, mount) in spec.mounts.iter().enumerate() {
             assembly.apply(mount, index)?;
         }
         // The skeleton of the root is not a place to write. Only what was mounted writable is.
-        sys::add_mount_attrs(assembly.jail.0.as_fd(), sys::MOUNT_ATTR_RDONLY, false).stage("root", || "seal the skeleton".into())?;
+        sys::add_mount_attrs(assembly.jail.0.as_fd(), sys::MOUNT_ATTR_RDONLY, false)
+            .stage("root", || "seal the skeleton".into())?;
         // The descriptors that name the host tree close here, before it is detached.
     }
 
@@ -335,7 +424,8 @@ fn build_root(spec: &Spec) -> Step<()> {
     std::env::set_current_dir(NEW).stage("root", || "enter the new root".into())?;
     // Pivoting a directory onto itself stacks the old root on top of the new one, and detaching
     // "." then removes it. No directory for the old root has to exist inside the jail.
-    sys::pivot_root(Path::new("."), Path::new(".")).stage("root", || "pivot into the new root".into())?;
+    sys::pivot_root(Path::new("."), Path::new("."))
+        .stage("root", || "pivot into the new root".into())?;
     sys::unmount_detach(Path::new(".")).stage("root", || "detach the scratch tmpfs".into())?;
     std::env::set_current_dir("/").stage("root", || "chdir".into())?;
     Ok(())
@@ -344,11 +434,17 @@ fn build_root(spec: &Spec) -> Step<()> {
 /// A path from the spec names a place in the host tree or in the new root. It has to be
 /// absolute and free of `.` and `..`, so that it means the same place wherever it is read.
 fn checked(path: &Path) -> Step<&Path> {
-    let normal = path.is_absolute() && path.components().all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    let normal = path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
     if normal {
         Ok(path)
     } else {
-        refuse("spec", format!("{} is not a normalized absolute path", path.display()))
+        refuse(
+            "spec",
+            format!("{} is not a normalized absolute path", path.display()),
+        )
     }
 }
 
@@ -378,20 +474,55 @@ impl Assembly {
         let nosuid_nodev = sys::MS_NOSUID | sys::MS_NODEV;
         let shown = |path: &Path| path.display().to_string();
         match mount {
-            Mount::Symlink { target, points_to } => self.jail.make_symlink(checked(target)?, points_to).stage("symlink", || shown(target)),
-            Mount::Bind { source, target, writable } => {
-                let from = self.host.open(checked(source)?).stage("bind", || format!("{} does not exist", source.display()))?;
+            Mount::Symlink { target, points_to } => self
+                .jail
+                .make_symlink(checked(target)?, points_to)
+                .stage("symlink", || shown(target)),
+            Mount::Bind {
+                source,
+                target,
+                writable,
+            } => {
+                let from = self
+                    .host
+                    .open(checked(source)?)
+                    .stage("bind", || format!("{} does not exist", source.display()))?;
                 let dir = is_dir(&from).stage("bind", || shown(source))?;
-                let to = self.jail.make(checked(target)?, dir).stage("mountpoint", || shown(target))?;
+                let to = self
+                    .jail
+                    .make(checked(target)?, dir)
+                    .stage("mountpoint", || shown(target))?;
                 let read_only = !*writable && !crash::fault("binds-lose-read-only");
-                let attrs = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV | if read_only { sys::MOUNT_ATTR_RDONLY } else { 0 };
+                let attrs = sys::MOUNT_ATTR_NOSUID
+                    | sys::MOUNT_ATTR_NODEV
+                    | if read_only { sys::MOUNT_ATTR_RDONLY } else { 0 };
                 bind(&from, &to, true, attrs).stage("bind", || shown(source))
             }
-            Mount::Tmpfs { target, size_mb, mode } => {
-                let to = self.jail.make_dir(checked(target)?).stage("mountpoint", || shown(target))?;
-                mount_new("tmpfs", nosuid_nodev, Some(&format!("mode={mode:o},size={size_mb}m")), &to).stage("tmpfs", || shown(target))
+            Mount::Tmpfs {
+                target,
+                size_mb,
+                mode,
+            } => {
+                let to = self
+                    .jail
+                    .make_dir(checked(target)?)
+                    .stage("mountpoint", || shown(target))?;
+                mount_new(
+                    "tmpfs",
+                    nosuid_nodev,
+                    Some(&format!("mode={mode:o},size={size_mb}m")),
+                    &to,
+                )
+                .stage("tmpfs", || shown(target))
             }
-            Mount::Overlay { target, base, lower_dir, lower_names, squash, scratch } => {
+            Mount::Overlay {
+                target,
+                base,
+                lower_dir,
+                lower_names,
+                squash,
+                scratch,
+            } => {
                 // The kernel parses the overlay's options as text, where `,` and `:` separate
                 // items, and the whole string is limited to one page. So every piece is first
                 // bound to a short private path made of safe characters, and the layers are
@@ -399,15 +530,28 @@ impl Assembly {
                 let parts = Path::new(PARTS).join(index.to_string());
                 let merged = parts.join("merged");
                 fs::create_dir_all(&merged).stage("overlay", || shown(&merged))?;
-                let pieces = [("base", Some(base)), ("layers", Some(lower_dir)), ("squash", squash.as_ref()), ("rw", Some(scratch))];
-                for (name, source) in pieces.into_iter().filter_map(|(name, source)| Some((name, source?))) {
+                let pieces = [
+                    ("base", Some(base)),
+                    ("layers", Some(lower_dir)),
+                    ("squash", squash.as_ref()),
+                    ("rw", Some(scratch)),
+                ];
+                for (name, source) in pieces
+                    .into_iter()
+                    .filter_map(|(name, source)| Some((name, source?)))
+                {
                     let part = parts.join(name);
                     fs::create_dir_all(&part).stage("overlay", || shown(&part))?;
-                    let from = self.host.open(checked(source)?).stage("overlay", || format!("{} does not exist", source.display()))?;
+                    let from = self
+                        .host
+                        .open(checked(source)?)
+                        .stage("overlay", || format!("{} does not exist", source.display()))?;
                     let to = sys::open_location(&part).stage("overlay", || shown(&part))?;
                     bind(&from, &to, false, 0).stage("overlay", || shown(source))?;
                 }
-                if let Some(bad) = lower_names.iter().find(|name| name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
+                if let Some(bad) = lower_names.iter().find(|name| {
+                    name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                }) {
                     return refuse("overlay", format!("layer name {bad:?} is not alphanumeric"));
                 }
                 let mut lower = lower_names.join(":");
@@ -422,14 +566,30 @@ impl Assembly {
                 // until pirca says so, which is the point of a transaction.
                 let data = format!("lowerdir={lower}{0}/base,upperdir={0}/rw/upper,workdir={0}/rw/work,userxattr,index=off,volatile", parts.display());
                 if data.len() >= 4096 {
-                    return refuse("overlay", format!("{} layers do not fit in one mount", lower_names.len()));
+                    return refuse(
+                        "overlay",
+                        format!("{} layers do not fit in one mount", lower_names.len()),
+                    );
                 }
-                let to = self.jail.make_dir(checked(target)?).stage("mountpoint", || shown(target))?;
-                std::env::set_current_dir(parts.join("layers")).stage("overlay", || "enter the layers".into())?;
-                let mounted = sys::mount_fs(Some(Path::new("overlay")), &merged, Some("overlay"), nosuid_nodev, Some(&data)).stage("overlay", || shown(target));
+                let to = self
+                    .jail
+                    .make_dir(checked(target)?)
+                    .stage("mountpoint", || shown(target))?;
+                std::env::set_current_dir(parts.join("layers"))
+                    .stage("overlay", || "enter the layers".into())?;
+                let mounted = sys::mount_fs(
+                    Some(Path::new("overlay")),
+                    &merged,
+                    Some("overlay"),
+                    nosuid_nodev,
+                    Some(&data),
+                )
+                .stage("overlay", || shown(target));
                 std::env::set_current_dir("/").stage("overlay", || "chdir".into())?;
                 mounted?;
-                sys::open_location(&merged).and_then(|merged| sys::attach_mount(merged.as_fd(), to.as_fd())).stage("overlay", || format!("{} (placing)", target.display()))
+                sys::open_location(&merged)
+                    .and_then(|merged| sys::attach_mount(merged.as_fd(), to.as_fd()))
+                    .stage("overlay", || format!("{} (placing)", target.display()))
             }
             Mount::Mask { target } => {
                 let to = match self.jail.open(checked(target)?) {
@@ -438,36 +598,80 @@ impl Assembly {
                     Err(_) => return Ok(()),
                 };
                 if is_dir(&to).stage("mask", || shown(target))? {
-                    mount_new("tmpfs", nosuid_nodev | sys::MS_RDONLY, Some("mode=0000,size=4k"), &to).stage("mask", || shown(target))
+                    mount_new(
+                        "tmpfs",
+                        nosuid_nodev | sys::MS_RDONLY,
+                        Some("mode=0000,size=4k"),
+                        &to,
+                    )
+                    .stage("mask", || shown(target))
                 } else {
-                    let null = self.host.open(Path::new("/dev/null")).stage("mask", || "/dev/null".into())?;
+                    let null = self
+                        .host
+                        .open(Path::new("/dev/null"))
+                        .stage("mask", || "/dev/null".into())?;
                     bind(&null, &to, false, 0).stage("mask", || shown(target))
                 }
             }
             Mount::Proc => {
                 let proc = Path::new("/proc");
-                let to = self.jail.make_dir(proc).stage("mountpoint", || "/proc".into())?;
-                mount_new("proc", nosuid_nodev | sys::MS_NOEXEC, None, &to).stage("proc", String::new)?;
+                let to = self
+                    .jail
+                    .make_dir(proc)
+                    .stage("mountpoint", || "/proc".into())?;
+                mount_new("proc", nosuid_nodev | sys::MS_NOEXEC, None, &to)
+                    .stage("proc", String::new)?;
                 for name in PROC_READ_ONLY {
                     let path = proc.join(name);
                     // Not every kernel has every one of them.
-                    let Ok(place) = self.jail.open(&path) else { continue };
-                    bind(&place, &place, true, sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV).stage("proc", || shown(&path))?;
+                    let Ok(place) = self.jail.open(&path) else {
+                        continue;
+                    };
+                    bind(
+                        &place,
+                        &place,
+                        true,
+                        sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV,
+                    )
+                    .stage("proc", || shown(&path))?;
                 }
                 for name in PROC_HIDDEN {
-                    self.apply(&Mount::Mask { target: proc.join(name) }, index)?;
+                    self.apply(
+                        &Mount::Mask {
+                            target: proc.join(name),
+                        },
+                        index,
+                    )?;
                 }
                 Ok(())
             }
             Mount::Sys => {
-                let to = self.jail.make_dir(Path::new("/sys")).stage("mountpoint", || "/sys".into())?;
+                let to = self
+                    .jail
+                    .make_dir(Path::new("/sys"))
+                    .stage("mountpoint", || "/sys".into())?;
                 match self.network {
                     // A new sysfs shows the devices of the network namespace of whoever mounts
                     // it, and only the owner of that namespace may mount one.
-                    Network::Isolated => mount_new("sysfs", nosuid_nodev | sys::MS_NOEXEC | sys::MS_RDONLY, None, &to).stage("sys", String::new),
+                    Network::Isolated => mount_new(
+                        "sysfs",
+                        nosuid_nodev | sys::MS_NOEXEC | sys::MS_RDONLY,
+                        None,
+                        &to,
+                    )
+                    .stage("sys", String::new),
                     Network::Host => {
-                        let from = self.host.open(Path::new("/sys")).stage("sys", String::new)?;
-                        bind(&from, &to, true, sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV).stage("sys", String::new)
+                        let from = self
+                            .host
+                            .open(Path::new("/sys"))
+                            .stage("sys", String::new)?;
+                        bind(
+                            &from,
+                            &to,
+                            true,
+                            sys::MOUNT_ATTR_RDONLY | sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV,
+                        )
+                        .stage("sys", String::new)
                     }
                 }
             }
@@ -482,13 +686,35 @@ impl Assembly {
         // Device nodes cannot be created without privilege, so the host's own are bound in.
         for name in fence::DEVICES {
             let device = dev.join(name);
-            bind(&self.host.open(&device)?, &self.jail.make(&device, false)?, false, 0)?;
+            bind(
+                &self.host.open(&device)?,
+                &self.jail.make(&device, false)?,
+                false,
+                0,
+            )?;
         }
-        for (name, points_to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2"), ("ptmx", "pts/ptmx")] {
-            self.jail.make_symlink(&dev.join(name), Path::new(points_to))?;
+        for (name, points_to) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+            ("ptmx", "pts/ptmx"),
+        ] {
+            self.jail
+                .make_symlink(&dev.join(name), Path::new(points_to))?;
         }
-        mount_new("tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(&format!("mode=1777,size={shm_mb}m")), &self.jail.make_dir(&dev.join("shm"))?)?;
-        mount_new("devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some("newinstance,ptmxmode=0666,mode=0620"), &self.jail.make_dir(&dev.join("pts"))?)
+        mount_new(
+            "tmpfs",
+            sys::MS_NOSUID | sys::MS_NODEV,
+            Some(&format!("mode=1777,size={shm_mb}m")),
+            &self.jail.make_dir(&dev.join("shm"))?,
+        )?;
+        mount_new(
+            "devpts",
+            sys::MS_NOSUID | sys::MS_NOEXEC,
+            Some("newinstance,ptmxmode=0666,mode=0620"),
+            &self.jail.make_dir(&dev.join("pts"))?,
+        )
     }
 }
 
@@ -514,15 +740,29 @@ mod tests {
     #[test]
     fn a_line_of_the_report_is_written_in_one_call() {
         assert_eq!(written(|report| tell(report, "R")), ["R\n"]);
-        let failure = Failure { stage: "exec", errno: 2, detail: "no-such\tprogram".into() };
-        assert_eq!(written(|report| write_failure(report, &failure)), ["E\texec\t2\tno-such program\n"]);
+        let failure = Failure {
+            stage: "exec",
+            errno: 2,
+            detail: "no-such\tprogram".into(),
+        };
+        assert_eq!(
+            written(|report| write_failure(report, &failure)),
+            ["E\texec\t2\tno-such program\n"]
+        );
     }
 
     #[test]
     fn a_line_of_the_report_is_one_line_and_fits_in_what_the_kernel_keeps_whole() {
-        assert_eq!(written(|report| tell(report, "E\tcwd\t2\ta\nb")), ["E\tcwd\t2\ta b\n"]);
+        assert_eq!(
+            written(|report| tell(report, "E\tcwd\t2\ta\nb")),
+            ["E\tcwd\t2\ta b\n"]
+        );
         let long = written(|report| tell(report, &format!("E\tcwd\t2\t{}", "é".repeat(5000))));
         assert_eq!(long.len(), 1);
-        assert!(long[0].len() <= 4096 && long[0].ends_with("é\n"), "{}", long[0].len());
+        assert!(
+            long[0].len() <= 4096 && long[0].ends_with("é\n"),
+            "{}",
+            long[0].len()
+        );
     }
 }

@@ -14,8 +14,20 @@ use support::{text, Sandbox};
 /// Runs `pirca shell` in `dir` with `lines` on its standard input.
 fn script(sandbox: &Sandbox, dir: &Path, lines: &str) -> Output {
     let root = sandbox.root.to_str().unwrap();
-    let mut child = sandbox.command(&["shell", "--root", root, "--timeout", "300"]).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+    let mut child = sandbox
+        .command(&["shell", "--root", root, "--timeout", "300"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
     child.wait_with_output().unwrap()
 }
 
@@ -37,10 +49,25 @@ fn lines_from_a_pipe_run_as_steps_and_carry_their_directory_and_variables() {
          second\n\
          ls ../new.txt\n",
     );
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
-    assert_eq!(text(&output.stdout), "hello there from src\na here-document, hello there\nfirst second\n../new.txt\n");
-    assert!(!sandbox.root.join("new.txt").exists(), "nothing reaches the real directory");
-    assert!(text(&output.stderr).contains("stays open, with 7 steps"), "{}", text(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert_eq!(
+        text(&output.stdout),
+        "hello there from src\na here-document, hello there\nfirst second\n../new.txt\n"
+    );
+    assert!(
+        !sandbox.root.join("new.txt").exists(),
+        "nothing reaches the real directory"
+    );
+    assert!(
+        text(&output.stderr).contains("stays open, with 7 steps"),
+        "{}",
+        text(&output.stderr)
+    );
     // Each line is a step with its output kept, like any `exec`.
     assert_eq!(sandbox.ok(&["output", "4"]), "hello there from src\n");
     sandbox.ok(&["discard"]);
@@ -70,29 +97,56 @@ fn pirca_commands_in_a_script_act_on_the_shells_workspace() {
     assert!(output.status.success(), "{out}{err}");
     assert!(out.contains("main moved from step 3 to step 2."), "{out}");
     // A path given to a pirca command is read from the directory the shell is in.
-    assert!(out.contains("A sub/note.txt") && !out.contains("keep.txt  "), "{out}");
-    assert!(out.contains("`:head other` switches this shell to it."), "{out}");
-    assert!(out.contains("this shell is on head other now, at step 4."), "{out}");
+    assert!(
+        out.contains("A sub/note.txt") && !out.contains("keep.txt  "),
+        "{out}"
+    );
+    assert!(
+        out.contains("`:head other` switches this shell to it."),
+        "{out}"
+    );
+    assert!(
+        out.contains("this shell is on head other now, at step 4."),
+        "{out}"
+    );
     assert!(out.contains("committed step 4"), "{out}");
-    assert!(!out.contains("never runs"), "the shell ends with its workspace\n{out}");
+    assert!(
+        !out.contains("never runs"),
+        "the shell ends with its workspace\n{out}"
+    );
     assert_eq!(sandbox.read("keep.txt"), "new\n");
     assert_eq!(sandbox.read("sub/note.txt"), "here\n");
-    assert!(!sandbox.root.join("sub/forked.txt").exists(), "the other head was not the one committed");
+    assert!(
+        !sandbox.root.join("sub/forked.txt").exists(),
+        "the other head was not the one committed"
+    );
     assert!(sandbox.ok(&["ls"]).contains("no open workspaces"));
 }
 
 #[test]
 fn the_shell_exits_with_the_status_of_its_last_line() {
     let sandbox = Sandbox::new("shell-status");
-    assert_eq!(script(&sandbox, &sandbox.root, "true\nsh -c 'exit 7'\n").status.code(), Some(7));
+    assert_eq!(
+        script(&sandbox, &sandbox.root, "true\nsh -c 'exit 7'\n")
+            .status
+            .code(),
+        Some(7)
+    );
     // `exit` alone leaves the shell, and what follows it does not run.
     let output = script(&sandbox, &sandbox.root, "echo before\nexit 3\necho after\n");
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(text(&output.stdout), "before\n");
     // A pirca command that fails says why, and the script goes on.
-    let output = script(&sandbox, &sandbox.root, ":goto 99\n:nonsense\n:run ls\necho still here\n");
+    let output = script(
+        &sandbox,
+        &sandbox.root,
+        ":goto 99\n:nonsense\n:run ls\necho still here\n",
+    );
     let err = text(&output.stderr);
-    assert!(err.contains("there is no `:nonsense`") && err.contains("`run` is for the command line"), "{err}");
+    assert!(
+        err.contains("there is no `:nonsense`") && err.contains("`run` is for the command line"),
+        "{err}"
+    );
     assert_eq!(text(&output.stdout), "still here\n");
     assert!(output.status.success());
     sandbox.ok(&["discard"]);
@@ -103,7 +157,11 @@ fn a_shell_in_which_nothing_ran_leaves_no_workspace_behind() {
     let sandbox = Sandbox::new("shell-empty");
     let output = script(&sandbox, &sandbox.root, "\n   \n");
     assert!(output.status.success());
-    assert!(text(&output.stderr).contains("nothing ran, so the workspace"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("nothing ran, so the workspace"),
+        "{}",
+        text(&output.stderr)
+    );
     assert!(sandbox.ok(&["ls"]).contains("no open workspaces"));
     // A workspace that was already open is left as it was.
     sandbox.step_ok("echo kept > kept.txt");
@@ -116,7 +174,11 @@ fn a_shell_in_which_nothing_ran_leaves_no_workspace_behind() {
 fn the_first_line_runs_where_pirca_was_started() {
     let sandbox = Sandbox::new("shell-start");
     sandbox.write("deep/down/here.txt", "found\n");
-    let output = script(&sandbox, &sandbox.root.join("deep/down"), "cat here.txt\ncd ..\n");
+    let output = script(
+        &sandbox,
+        &sandbox.root.join("deep/down"),
+        "cat here.txt\ncd ..\n",
+    );
     assert_eq!(text(&output.stdout), "found\n", "{}", text(&output.stderr));
     // After that, a line starts where the one before it ended, wherever pirca is started.
     let output = script(&sandbox, &sandbox.root, "basename \"$PWD\"\n");
@@ -137,7 +199,9 @@ fn terminal(sandbox: &Sandbox, cols: u16) -> Terminal {
 
 /// Waits until one row of the screen is exactly `row`.
 fn wait_for_row(terminal: &mut Terminal, row: &str) {
-    terminal.wait(&format!("a row that reads {row:?}"), |vt| vt.lines().iter().any(|line| line == row));
+    terminal.wait(&format!("a row that reads {row:?}"), |vt| {
+        vt.lines().iter().any(|line| line == row)
+    });
 }
 
 #[test]
@@ -148,7 +212,10 @@ fn a_person_types_lines_sees_what_they_changed_and_takes_them_back() {
     terminal.send("echo hello > new.txt\r");
     terminal.wait_for("[step 1: wrote 1 file]");
     terminal.wait_for_line("pirca:1 $ ");
-    assert!(!sandbox.root.join("new.txt").exists(), "the real directory is untouched");
+    assert!(
+        !sandbox.root.join("new.txt").exists(),
+        "the real directory is untouched"
+    );
 
     terminal.send("mkdir sub; cd sub\r");
     terminal.wait_for_line("pirca:2 sub $ ");
@@ -172,7 +239,12 @@ fn a_person_types_lines_sees_what_they_changed_and_takes_them_back() {
     let (status, screen) = terminal.finish();
     assert!(status.success(), "{screen}");
     // The terminal breaks the sentence where its row ends.
-    assert!(screen.replace('\n', "").contains("stays open, with 3 steps"), "{screen}");
+    assert!(
+        screen
+            .replace('\n', "")
+            .contains("stays open, with 3 steps"),
+        "{screen}"
+    );
     assert!(sandbox.ok(&["status"]).contains("A new.txt"));
     sandbox.ok(&["discard"]);
 }
@@ -186,7 +258,9 @@ fn editing_history_and_completion_work_on_a_real_terminal() {
 
     // Move back over what was typed and insert there.
     terminal.send(&format!("echo abc{LEFT}{LEFT}{LEFT}X"));
-    terminal.wait("the cursor before `abc`", |vt| vt.cursor().1 == "pirca:0 $ echo X".len());
+    terminal.wait("the cursor before `abc`", |vt| {
+        vt.cursor().1 == "pirca:0 $ echo X".len()
+    });
     terminal.send("\r");
     wait_for_row(&mut terminal, "Xabc");
     terminal.wait_for_line("pirca:1 $ ");
@@ -224,7 +298,15 @@ fn editing_history_and_completion_work_on_a_real_terminal() {
     terminal.send("\x04");
     assert!(terminal.finish().0.success());
     let history = std::fs::read_to_string(sandbox.store.join("history")).unwrap();
-    assert_eq!(history.lines().collect::<Vec<_>>(), ["\"echo Xabc\"", "\"echo x > transaction-only.txt; rm real-file.txt\"", "\"touch notes-a.md notes-b.md\"", "\"echo Xabc\""]);
+    assert_eq!(
+        history.lines().collect::<Vec<_>>(),
+        [
+            "\"echo Xabc\"",
+            "\"echo x > transaction-only.txt; rm real-file.txt\"",
+            "\"touch notes-a.md notes-b.md\"",
+            "\"echo Xabc\""
+        ]
+    );
     sandbox.ok(&["discard"]);
 }
 
@@ -266,7 +348,11 @@ fn ctrl_c_while_the_jail_is_still_being_built_is_not_lost() {
     let children = format!("/proc/{0}/task/{0}/children", terminal.pid());
     let started = std::time::Instant::now();
     while std::fs::read_to_string(&children).map_or(true, |children| children.trim().is_empty()) {
-        assert!(started.elapsed() < Duration::from_secs(120), "the jail never appeared\n{}", terminal.picture());
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the jail never appeared\n{}",
+            terminal.picture()
+        );
         std::thread::yield_now();
     }
     terminal.send("\x03");
@@ -287,12 +373,23 @@ fn what_a_command_printed_is_never_drawn_over() {
     // No line break at the end. The prompt starts on the next row, and a mark says why.
     terminal.send("printf 'no line break'\r");
     terminal.wait_for_line("pirca:1 $ ");
-    assert!(terminal.vt.lines().iter().any(|line| line == "no line break%"), "{}", terminal.picture());
+    assert!(
+        terminal
+            .vt
+            .lines()
+            .iter()
+            .any(|line| line == "no line break%"),
+        "{}",
+        terminal.picture()
+    );
     // With one, there is no mark and no empty row.
     terminal.send("echo complete\r");
     terminal.wait_for_line("pirca:2 $ ");
     let lines = terminal.vt.lines();
-    let at = lines.iter().position(|line| line == "complete").unwrap_or_else(|| panic!("{}", terminal.picture()));
+    let at = lines
+        .iter()
+        .position(|line| line == "complete")
+        .unwrap_or_else(|| panic!("{}", terminal.picture()));
     assert_eq!(lines[at + 1], "pirca:2 $", "{}", terminal.picture());
     terminal.send("\x04");
     terminal.finish();
@@ -308,7 +405,11 @@ fn pasted_text_and_open_quotes_wait_for_enter() {
     terminal.send("\x1b[200~echo one\necho two\x1b[201~");
     terminal.wait_for_line("> echo two");
     terminal.settle(Duration::from_millis(500));
-    assert!(!terminal.vt.lines().iter().any(|line| line == "one"), "{}", terminal.picture());
+    assert!(
+        !terminal.vt.lines().iter().any(|line| line == "one"),
+        "{}",
+        terminal.picture()
+    );
     terminal.send("\r");
     wait_for_row(&mut terminal, "one");
     wait_for_row(&mut terminal, "two");
@@ -335,11 +436,23 @@ fn a_line_longer_than_the_terminal_wraps_and_stays_editable() {
     terminal.send("echo aaaaaaaaaabbbbbbbbbb");
     terminal.wait_for_line("aaaaabbbbbbbbbb");
     let first = terminal.vt.cursor().0 - 1;
-    assert_eq!(terminal.vt.lines()[first], "pirca:0 $ echo aaaaa", "{}", terminal.picture());
+    assert_eq!(
+        terminal.vt.lines()[first],
+        "pirca:0 $ echo aaaaa",
+        "{}",
+        terminal.picture()
+    );
     // Insert at the start. Everything after it moves, across the row boundary.
     terminal.send("\x01X=1 ");
-    terminal.wait("the cursor after the inserted text", |vt| vt.cursor() == (first, "pirca:0 $ X=1 ".len()));
-    assert_eq!(terminal.vt.lines()[first..first + 2], ["pirca:0 $ X=1 echo a", "aaaaaaaaabbbbbbbbbb"], "{}", terminal.picture());
+    terminal.wait("the cursor after the inserted text", |vt| {
+        vt.cursor() == (first, "pirca:0 $ X=1 ".len())
+    });
+    assert_eq!(
+        terminal.vt.lines()[first..first + 2],
+        ["pirca:0 $ X=1 echo a", "aaaaaaaaabbbbbbbbbb"],
+        "{}",
+        terminal.picture()
+    );
     terminal.send("\r");
     wait_for_row(&mut terminal, "aaaaaaaaaabbbbbbbbbb");
     terminal.wait_for_line("pirca:1 $ ");

@@ -21,10 +21,21 @@ pub enum Span {
 
 /// The paths that differ over a span. `under` keeps only the paths inside those directories,
 /// given relative to the workspace root. An empty list keeps everything.
-pub fn changes(workspace: &Workspace, tree: &Tree, span: Span, under: &[PathBuf]) -> Result<Vec<Change>> {
+pub fn changes(
+    workspace: &Workspace,
+    tree: &Tree,
+    span: Span,
+    under: &[PathBuf],
+) -> Result<Vec<Change>> {
     let (before, after) = match span {
-        Span::Since(state) => (View::base(&workspace.root), View::at(workspace, tree, state)?),
-        Span::Step(state) => (View::at(workspace, tree, tree.nodes[state].parent.unwrap_or(0))?, View::at(workspace, tree, state)?),
+        Span::Since(state) => (
+            View::base(&workspace.root),
+            View::at(workspace, tree, state)?,
+        ),
+        Span::Step(state) => (
+            View::at(workspace, tree, tree.nodes[state].parent.unwrap_or(0))?,
+            View::at(workspace, tree, state)?,
+        ),
     };
     let mut found = view::changes(&before, &after)?;
     if !under.is_empty() {
@@ -63,8 +74,20 @@ impl Counts {
         if self.total() == 0 {
             return "nothing".to_string();
         }
-        let parts: Vec<String> = [(self.added, "added"), (self.modified, "modified"), (self.deleted, "deleted")].iter().filter(|(count, _)| *count > 0).map(|(count, word)| format!("{count} {word}")).collect();
-        format!("{} ({})", show::count(self.total() as u64, "path", "paths"), parts.join(", "))
+        let parts: Vec<String> = [
+            (self.added, "added"),
+            (self.modified, "modified"),
+            (self.deleted, "deleted"),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, word)| format!("{count} {word}"))
+        .collect();
+        format!(
+            "{} ({})",
+            show::count(self.total() as u64, "path", "paths"),
+            parts.join(", ")
+        )
     }
 }
 
@@ -106,7 +129,9 @@ impl Paint {
 /// A path as `git` writes it in a patch: quoted only when it has to be.
 pub fn quoted(prefix: &str, path: &Path) -> String {
     let bytes = path.as_os_str().as_bytes();
-    let plain = bytes.iter().all(|byte| *byte >= 0x20 && *byte != b'"' && *byte != b'\\' && *byte != 0x7f);
+    let plain = bytes
+        .iter()
+        .all(|byte| *byte >= 0x20 && *byte != b'"' && *byte != b'\\' && *byte != 0x7f);
     if plain {
         return format!("{prefix}{}", String::from_utf8_lossy(bytes));
     }
@@ -130,10 +155,41 @@ pub fn summary(changes: &[Change], paint: Paint) -> String {
     let mut out = String::new();
     for change in changes {
         let detail = match (&change.before, &change.after) {
-            (_, Some(Node { kind: NodeKind::Dir, .. })) | (Some(Node { kind: NodeKind::Dir, .. }), None) => "directory".to_string(),
-            (_, Some(Node { kind: NodeKind::File { size, .. }, .. })) => show::bytes(*size),
-            (Some(Node { kind: NodeKind::File { size, .. }, .. }), None) => show::bytes(*size),
-            (_, Some(Node { kind: NodeKind::Symlink { target }, .. })) => format!("-> {}", target.display()),
+            (
+                _,
+                Some(Node {
+                    kind: NodeKind::Dir,
+                    ..
+                }),
+            )
+            | (
+                Some(Node {
+                    kind: NodeKind::Dir,
+                    ..
+                }),
+                None,
+            ) => "directory".to_string(),
+            (
+                _,
+                Some(Node {
+                    kind: NodeKind::File { size, .. },
+                    ..
+                }),
+            ) => show::bytes(*size),
+            (
+                Some(Node {
+                    kind: NodeKind::File { size, .. },
+                    ..
+                }),
+                None,
+            ) => show::bytes(*size),
+            (
+                _,
+                Some(Node {
+                    kind: NodeKind::Symlink { target },
+                    ..
+                }),
+            ) => format!("-> {}", target.display()),
             _ => String::new(),
         };
         // A bit that makes a program run as the file's owner or group is said in words, on a
@@ -145,11 +201,26 @@ pub fn summary(changes: &[Change], paint: Paint) -> String {
             _ => " (setuid, setgid)",
         };
         let mode = match (&change.before, &change.after) {
-            (Some(before), Some(after)) if before.mode != after.mode && change.letter() == 'M' => format!("  mode {:o} -> {:o}{}", before.mode, after.mode, special(after.mode)),
-            (_, Some(after)) if after.mode & 0o6000 != 0 => format!("  mode {:o}{}", after.mode, special(after.mode)),
+            (Some(before), Some(after)) if before.mode != after.mode && change.letter() == 'M' => {
+                format!(
+                    "  mode {:o} -> {:o}{}",
+                    before.mode,
+                    after.mode,
+                    special(after.mode)
+                )
+            }
+            (_, Some(after)) if after.mode & 0o6000 != 0 => {
+                format!("  mode {:o}{}", after.mode, special(after.mode))
+            }
             _ => String::new(),
         };
-        out.push_str(&format!("{} {}  {}{}\n", paint.letter(change.letter()), quoted("", &change.path), detail, mode));
+        out.push_str(&format!(
+            "{} {}  {}{}\n",
+            paint.letter(change.letter()),
+            quoted("", &change.path),
+            detail,
+            mode
+        ));
     }
     out
 }
@@ -168,11 +239,29 @@ fn side(node: &Option<Node>) -> Result<Option<Side>> {
     let Some(node) = node else { return Ok(None) };
     Ok(match &node.kind {
         NodeKind::File { size, .. } => {
-            let text = if *size <= TEXT_LIMIT { Some(fs::read(&node.location).context(|| format!("reading {}", node.location.display()))?).filter(|bytes| textdiff::is_text(bytes)) } else { None };
-            Some(Side { git_mode: if node.mode & 0o111 != 0 { 0o100755 } else { 0o100644 }, text })
+            let text = if *size <= TEXT_LIMIT {
+                Some(
+                    fs::read(&node.location)
+                        .context(|| format!("reading {}", node.location.display()))?,
+                )
+                .filter(|bytes| textdiff::is_text(bytes))
+            } else {
+                None
+            };
+            Some(Side {
+                git_mode: if node.mode & 0o111 != 0 {
+                    0o100755
+                } else {
+                    0o100644
+                },
+                text,
+            })
         }
         // To git a symbolic link is a small file whose content is where it points.
-        NodeKind::Symlink { target } => Some(Side { git_mode: 0o120000, text: Some(target.as_os_str().as_bytes().to_vec()) }),
+        NodeKind::Symlink { target } => Some(Side {
+            git_mode: 0o120000,
+            text: Some(target.as_os_str().as_bytes().to_vec()),
+        }),
         // Patches do not describe directories, pipes, sockets or devices.
         NodeKind::Dir | NodeKind::Pipe | NodeKind::Other => None,
     })
@@ -200,7 +289,9 @@ pub fn patch(changes: &[Change], paint: Paint) -> Result<String> {
         let bold = |text: String| paint.wrap("1", &text);
         // A file that turns into a link, or the reverse, is a deletion and then an addition.
         let pairs: Vec<(Option<&Side>, Option<&Side>)> = match (&before, &after) {
-            (Some(old), Some(new)) if (old.git_mode == 0o120000) != (new.git_mode == 0o120000) => vec![(Some(old), None), (None, Some(new))],
+            (Some(old), Some(new)) if (old.git_mode == 0o120000) != (new.git_mode == 0o120000) => {
+                vec![(Some(old), None), (None, Some(new))]
+            }
             _ => vec![(before.as_ref(), after.as_ref())],
         };
         for (old, new) in pairs {
@@ -208,21 +299,53 @@ pub fn patch(changes: &[Change], paint: Paint) -> Result<String> {
             out.push('\n');
             match (old, new) {
                 (None, Some(new)) => out.push_str(&format!("new file mode {:o}\n", new.git_mode)),
-                (Some(old), None) => out.push_str(&format!("deleted file mode {:o}\n", old.git_mode)),
-                (Some(old), Some(new)) if old.git_mode != new.git_mode => out.push_str(&format!("old mode {:o}\nnew mode {:o}\n", old.git_mode, new.git_mode)),
+                (Some(old), None) => {
+                    out.push_str(&format!("deleted file mode {:o}\n", old.git_mode))
+                }
+                (Some(old), Some(new)) if old.git_mode != new.git_mode => out.push_str(&format!(
+                    "old mode {:o}\nnew mode {:o}\n",
+                    old.git_mode, new.git_mode
+                )),
                 _ => {}
             }
             let (Some(old_text), Some(new_text)) = (text_of(old), text_of(new)) else {
-                out.push_str(&format!("Binary files {} and {} differ\n", if old.is_some() { &old_name } else { "/dev/null" }, if new.is_some() { &new_name } else { "/dev/null" }));
+                out.push_str(&format!(
+                    "Binary files {} and {} differ\n",
+                    if old.is_some() {
+                        &old_name
+                    } else {
+                        "/dev/null"
+                    },
+                    if new.is_some() {
+                        &new_name
+                    } else {
+                        "/dev/null"
+                    }
+                ));
                 continue;
             };
-            let body = textdiff::unified(old_text, new_text, 3, &|sign, line| paint.line(sign, line));
+            let body =
+                textdiff::unified(old_text, new_text, 3, &|sign, line| paint.line(sign, line));
             if body.is_empty() {
                 continue;
             }
-            out.push_str(&bold(format!("--- {}", if old.is_some() { &old_name } else { "/dev/null" })));
+            out.push_str(&bold(format!(
+                "--- {}",
+                if old.is_some() {
+                    &old_name
+                } else {
+                    "/dev/null"
+                }
+            )));
             out.push('\n');
-            out.push_str(&bold(format!("+++ {}", if new.is_some() { &new_name } else { "/dev/null" })));
+            out.push_str(&bold(format!(
+                "+++ {}",
+                if new.is_some() {
+                    &new_name
+                } else {
+                    "/dev/null"
+                }
+            )));
             out.push('\n');
             out.push_str(&body);
         }
@@ -236,16 +359,38 @@ mod tests {
 
     #[test]
     fn paths_are_quoted_only_when_git_would() {
-        assert_eq!(quoted("a/", Path::new("src/año nuevo.rs")), "a/src/año nuevo.rs");
+        assert_eq!(
+            quoted("a/", Path::new("src/año nuevo.rs")),
+            "a/src/año nuevo.rs"
+        );
         assert_eq!(quoted("b/", Path::new("tab\there")), "\"b/tab\\there\"");
-        assert_eq!(quoted("a/", Path::new("quote\"and\\slash")), "\"a/quote\\\"and\\\\slash\"");
+        assert_eq!(
+            quoted("a/", Path::new("quote\"and\\slash")),
+            "\"a/quote\\\"and\\\\slash\""
+        );
         assert_eq!(quoted("a/", Path::new("bell\x07")), "\"a/bell\\007\"");
     }
 
     #[test]
     fn counts_read_as_a_sentence() {
         assert_eq!(Counts::default().describe(), "nothing");
-        assert_eq!(Counts { added: 1, modified: 0, deleted: 0 }.describe(), "1 path (1 added)");
-        assert_eq!(Counts { added: 1, modified: 2, deleted: 3 }.describe(), "6 paths (1 added, 2 modified, 3 deleted)");
+        assert_eq!(
+            Counts {
+                added: 1,
+                modified: 0,
+                deleted: 0
+            }
+            .describe(),
+            "1 path (1 added)"
+        );
+        assert_eq!(
+            Counts {
+                added: 1,
+                modified: 2,
+                deleted: 3
+            }
+            .describe(),
+            "6 paths (1 added, 2 modified, 3 deleted)"
+        );
     }
 }

@@ -28,28 +28,39 @@ pub struct Scene<'a> {
 
 /// Words a shell runs that are not files on the search path.
 const BUILTINS: &[&str] = &[
-    "alias", "bg", "break", "cd", "command", "continue", "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit", "export", "false", "fi", "for", "function", "if", "local",
-    "printf", "pwd", "read", "return", "set", "shift", "source", "test", "then", "time", "trap", "true", "type", "umask", "unset", "until", "wait", "while",
+    "alias", "bg", "break", "cd", "command", "continue", "declare", "do", "done", "echo", "elif",
+    "else", "esac", "eval", "exec", "exit", "export", "false", "fi", "for", "function", "if",
+    "local", "printf", "pwd", "read", "return", "set", "shift", "source", "test", "then", "time",
+    "trap", "true", "type", "umask", "unset", "until", "wait", "while",
 ];
 
 /// Commands whose arguments are directories.
 const TAKES_DIRECTORIES: &[&str] = &["cd", "pushd", "rmdir"];
 
 fn is_name(text: &str) -> bool {
-    text.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    text.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 impl Scene<'_> {
     fn variable(&self, name: &str) -> Option<&str> {
-        self.env.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str())
+        self.env
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.as_str())
     }
 
     /// The directory of the jail that the typed start of a path names. `typed` ends in a
     /// slash or is empty. A tilde or a variable at its start stands for what the shell would
     /// put there.
     fn directory(&self, typed: &str, tilde: bool) -> PathBuf {
-        let (first, rest) = typed.split_once('/').map_or((typed, ""), |(first, rest)| (first, rest));
-        let start = match first.strip_prefix('$').map(|name| name.trim_start_matches('{').trim_end_matches('}')) {
+        let (first, rest) = typed
+            .split_once('/')
+            .map_or((typed, ""), |(first, rest)| (first, rest));
+        let start = match first
+            .strip_prefix('$')
+            .map(|name| name.trim_start_matches('{').trim_end_matches('}'))
+        {
             _ if tilde && first == "~" => self.variable("HOME").map(PathBuf::from),
             Some(name) if !name.is_empty() => self.variable(name).map(PathBuf::from),
             _ => None,
@@ -62,17 +73,43 @@ impl Scene<'_> {
 
     fn names(&self, word: &Word, text: &str, cursor: usize) -> Vec<Candidate> {
         let typed = &text[word.tail..cursor];
-        let (before, last) = word.value.rsplit_once('/').map_or(("", word.value.as_str()), |(before, last)| (before, last));
+        let (before, last) = word
+            .value
+            .rsplit_once('/')
+            .map_or(("", word.value.as_str()), |(before, last)| (before, last));
         let has_directory = word.value.contains('/');
 
         // A variable, as long as the shell would expand it where it stands.
-        if let Some(name) = typed.strip_prefix('$').filter(|name| is_name(name) && word.tail_quote != Some('\'')) {
-            let mut names: Vec<&str> = self.env.iter().map(|(known, _)| known.as_str()).filter(|known| known.starts_with(name)).collect();
+        if let Some(name) = typed
+            .strip_prefix('$')
+            .filter(|name| is_name(name) && word.tail_quote != Some('\''))
+        {
+            let mut names: Vec<&str> = self
+                .env
+                .iter()
+                .map(|(known, _)| known.as_str())
+                .filter(|known| known.starts_with(name))
+                .collect();
             names.sort_unstable();
-            return names.into_iter().map(|known| Candidate { text: format!("${known}"), label: format!("${known}"), finished: false }).collect();
+            return names
+                .into_iter()
+                .map(|known| Candidate {
+                    text: format!("${known}"),
+                    label: format!("${known}"),
+                    finished: false,
+                })
+                .collect();
         }
         if word.tilde && !has_directory {
-            return if word.value == "~" { vec![Candidate { text: "~/".into(), label: "~/".into(), finished: false }] } else { Vec::new() };
+            return if word.value == "~" {
+                vec![Candidate {
+                    text: "~/".into(),
+                    label: "~/".into(),
+                    finished: false,
+                }]
+            } else {
+                Vec::new()
+            };
         }
 
         let mut found: BTreeMap<String, Listed> = BTreeMap::new();
@@ -81,20 +118,44 @@ impl Scene<'_> {
             if last.is_empty() {
                 return Vec::new();
             }
-            for dir in self.variable("PATH").unwrap_or("").split(':').filter(|dir| dir.starts_with('/')) {
-                for listed in (self.list)(Path::new(dir)).into_iter().filter(|listed| listed.runnable) {
+            for dir in self
+                .variable("PATH")
+                .unwrap_or("")
+                .split(':')
+                .filter(|dir| dir.starts_with('/'))
+            {
+                for listed in (self.list)(Path::new(dir))
+                    .into_iter()
+                    .filter(|listed| listed.runnable)
+                {
                     found.entry(listed.name.clone()).or_insert(listed);
                 }
             }
             for name in BUILTINS {
-                found.entry(name.to_string()).or_insert(Listed { name: name.to_string(), is_dir: false, runnable: true });
+                found.entry(name.to_string()).or_insert(Listed {
+                    name: name.to_string(),
+                    is_dir: false,
+                    runnable: true,
+                });
             }
         } else {
-            let directory = self.directory(if has_directory { &word.value[..before.len() + 1] } else { "" }, word.tilde);
+            let directory = self.directory(
+                if has_directory {
+                    &word.value[..before.len() + 1]
+                } else {
+                    ""
+                },
+                word.tilde,
+            );
             let only_directories = TAKES_DIRECTORIES.contains(&word.command.as_str());
             for listed in (self.list)(&directory) {
                 // The name of a command with a path in it is something that can be run.
-                let fits = listed.is_dir || if word.names_a_command { listed.runnable } else { !only_directories };
+                let fits = listed.is_dir
+                    || if word.names_a_command {
+                        listed.runnable
+                    } else {
+                        !only_directories
+                    };
                 if fits {
                     found.insert(listed.name.clone(), listed);
                 }
@@ -103,7 +164,10 @@ impl Scene<'_> {
         found
             .into_values()
             // Names that start with a dot are offered once a dot has been typed.
-            .filter(|listed| listed.name.starts_with(last) && (last.starts_with('.') || !listed.name.starts_with('.')))
+            .filter(|listed| {
+                listed.name.starts_with(last)
+                    && (last.starts_with('.') || !listed.name.starts_with('.'))
+            })
             .map(|listed| {
                 let mut text = syntax::escaped(&listed.name, word.tail_quote);
                 let mut label = listed.name.clone();
@@ -113,7 +177,11 @@ impl Scene<'_> {
                 } else if let Some(quote) = word.tail_quote {
                     text.push(quote);
                 }
-                Candidate { text, label, finished: !listed.is_dir }
+                Candidate {
+                    text,
+                    label,
+                    finished: !listed.is_dir,
+                }
             })
             .collect()
     }
@@ -123,12 +191,24 @@ impl Scene<'_> {
     fn in_a_command(&self, text: &str, cursor: usize) -> Option<Completion> {
         let colon = text.find(':')?;
         let typed = &text[colon + 1..cursor];
-        let start = typed.rfind(char::is_whitespace).map_or(colon + 1, |index| colon + 1 + index + 1);
+        let start = typed
+            .rfind(char::is_whitespace)
+            .map_or(colon + 1, |index| colon + 1 + index + 1);
         let last = &text[start..cursor];
         let mut before = typed[..start - colon - 1].split_whitespace();
         let offer = |names: &mut dyn Iterator<Item = &str>| {
-            let candidates = names.filter(|name| name.starts_with(last)).map(|name| Candidate { text: name.to_string(), label: name.to_string(), finished: true }).collect();
-            Some(Completion { range: start..cursor, candidates })
+            let candidates = names
+                .filter(|name| name.starts_with(last))
+                .map(|name| Candidate {
+                    text: name.to_string(),
+                    label: name.to_string(),
+                    finished: true,
+                })
+                .collect();
+            Some(Completion {
+                range: start..cursor,
+                candidates,
+            })
         };
         let Some(verb) = before.next() else {
             return offer(&mut self.commands.iter().map(|(name, _)| *name));
@@ -138,7 +218,11 @@ impl Scene<'_> {
             return offer(&mut self.heads.iter().map(String::as_str));
         }
         if last.starts_with('-') {
-            let options = self.commands.iter().find(|(name, _)| *name == verb).map_or(&[][..], |(_, options)| options);
+            let options = self
+                .commands
+                .iter()
+                .find(|(name, _)| *name == verb)
+                .map_or(&[][..], |(_, options)| options);
             return offer(&mut options.iter().copied());
         }
         None
@@ -154,7 +238,10 @@ pub fn complete(scene: &Scene, text: &str, cursor: usize) -> Completion {
         }
     }
     let word = syntax::word_at(text, cursor);
-    Completion { range: word.tail..cursor, candidates: scene.names(&word, text, cursor) }
+    Completion {
+        range: word.tail..cursor,
+        candidates: scene.names(&word, text, cursor),
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +249,21 @@ mod tests {
     use super::*;
 
     const FILES: &[(&str, &[&str])] = &[
-        ("/work", &["src/", "scripts/", "setup.py", "my notes.txt", "it's.md", "run.sh*", ".env", ".git/", "Makefile", "cost $5.txt"]),
+        (
+            "/work",
+            &[
+                "src/",
+                "scripts/",
+                "setup.py",
+                "my notes.txt",
+                "it's.md",
+                "run.sh*",
+                ".env",
+                ".git/",
+                "Makefile",
+                "cost $5.txt",
+            ],
+        ),
         ("/work/src", &["main.rs", "math.rs", "ui/"]),
         ("/work/my dir", &["a b.txt"]),
         ("/home/me", &["projects/", ".profile"]),
@@ -172,26 +273,72 @@ mod tests {
     ];
 
     fn list(dir: &Path) -> Vec<Listed> {
-        let entries = FILES.iter().find(|(known, _)| Path::new(known) == dir).map_or(&[][..], |(_, entries)| entries);
-        entries.iter().map(|entry| Listed { name: entry.trim_end_matches(['/', '*']).to_string(), is_dir: entry.ends_with('/'), runnable: entry.ends_with('*') }).collect()
+        let entries = FILES
+            .iter()
+            .find(|(known, _)| Path::new(known) == dir)
+            .map_or(&[][..], |(_, entries)| entries);
+        entries
+            .iter()
+            .map(|entry| Listed {
+                name: entry.trim_end_matches(['/', '*']).to_string(),
+                is_dir: entry.ends_with('/'),
+                runnable: entry.ends_with('*'),
+            })
+            .collect()
     }
 
     /// Completes at the `|` in `marked` and returns the text each candidate would leave,
     /// with the `|` where the cursor would be.
     fn offers(marked: &str) -> Vec<String> {
-        let env = [("HOME".to_string(), "/home/me".to_string()), ("HOSTTYPE".to_string(), "x".to_string()), ("PATH".to_string(), "/usr/bin:/opt/tools:relative".to_string())];
+        let env = [
+            ("HOME".to_string(), "/home/me".to_string()),
+            ("HOSTTYPE".to_string(), "x".to_string()),
+            (
+                "PATH".to_string(),
+                "/usr/bin:/opt/tools:relative".to_string(),
+            ),
+        ];
         let heads = ["main".to_string(), "try".to_string()];
-        let scene = Scene { cwd: Path::new("/work"), env: &env, heads: &heads, commands: &[("diff", &["--step", "--summary", "--head"]), ("drop", &[]), ("head", &[]), ("undo", &["--head"])], list: &list };
+        let scene = Scene {
+            cwd: Path::new("/work"),
+            env: &env,
+            heads: &heads,
+            commands: &[
+                ("diff", &["--step", "--summary", "--head"]),
+                ("drop", &[]),
+                ("head", &[]),
+                ("undo", &["--head"]),
+            ],
+            list: &list,
+        };
         let cursor = marked.find('|').expect("the cursor is marked");
         let text = marked.replace('|', "");
         let completion = complete(&scene, &text, cursor);
-        completion.candidates.iter().map(|candidate| format!("{}{}{}|{}", &text[..completion.range.start], candidate.text, if candidate.finished { " " } else { "" }, &text[completion.range.end..])).collect()
+        completion
+            .candidates
+            .iter()
+            .map(|candidate| {
+                format!(
+                    "{}{}{}|{}",
+                    &text[..completion.range.start],
+                    candidate.text,
+                    if candidate.finished { " " } else { "" },
+                    &text[completion.range.end..]
+                )
+            })
+            .collect()
     }
 
     #[test]
     fn file_names_of_the_jail() {
-        assert_eq!(offers("cat s|"), ["cat scripts/|", "cat setup.py |", "cat src/|"]);
-        assert_eq!(offers("cat src/ma|"), ["cat src/main.rs |", "cat src/math.rs |"]);
+        assert_eq!(
+            offers("cat s|"),
+            ["cat scripts/|", "cat setup.py |", "cat src/|"]
+        );
+        assert_eq!(
+            offers("cat src/ma|"),
+            ["cat src/main.rs |", "cat src/math.rs |"]
+        );
         assert_eq!(offers("cat ./src/u|"), ["cat ./src/ui/|"]);
         assert_eq!(offers("cat /us|"), ["cat /usr/|"]);
         assert_eq!(offers("cat nothing|"), Vec::<String>::new());
@@ -229,7 +376,11 @@ mod tests {
         assert_eq!(offers("echo $HO|"), ["echo $HOME|", "echo $HOSTTYPE|"]);
         assert_eq!(offers("echo \"$PA|"), ["echo \"$PATH|"]);
         assert_eq!(offers("echo src/$HOM|"), ["echo src/$HOME|"]);
-        assert_eq!(offers("echo '$HO|"), Vec::<String>::new(), "single quotes keep the dollar a dollar");
+        assert_eq!(
+            offers("echo '$HO|"),
+            Vec::<String>::new(),
+            "single quotes keep the dollar a dollar"
+        );
     }
 
     #[test]
@@ -237,11 +388,18 @@ mod tests {
         assert_eq!(offers("ca|"), ["cargo |", "cargo-fmt |", "cat |"]);
         assert_eq!(offers("make && gi|"), ["make && git |", "make && gizmo |"]);
         assert_eq!(offers("ex|"), ["exec |", "exit |", "export |"]);
-        assert_eq!(offers("READ|"), Vec::<String>::new(), "a file that cannot be run is not a command");
+        assert_eq!(
+            offers("READ|"),
+            Vec::<String>::new(),
+            "a file that cannot be run is not a command"
+        );
         assert_eq!(offers("|"), Vec::<String>::new());
         // With a path in it, the name is a file that can be run, or a directory on the way.
         assert_eq!(offers("./|"), ["./run.sh |", "./scripts/|", "./src/|"]);
-        assert_eq!(offers("/usr/bin/c|"), ["/usr/bin/cargo |", "/usr/bin/cat |"]);
+        assert_eq!(
+            offers("/usr/bin/c|"),
+            ["/usr/bin/cargo |", "/usr/bin/cat |"]
+        );
     }
 
     #[test]
@@ -257,7 +415,13 @@ mod tests {
         assert_eq!(offers(":head |"), [":head main |", ":head try |"]);
         assert_eq!(offers(":drop t|"), [":drop try |"]);
         assert_eq!(offers(":undo --head m|"), [":undo --head main |"]);
-        assert_eq!(offers(":diff --s|"), [":diff --step |", ":diff --summary |"]);
-        assert_eq!(offers(":diff src/ma|"), [":diff src/main.rs |", ":diff src/math.rs |"]);
+        assert_eq!(
+            offers(":diff --s|"),
+            [":diff --step |", ":diff --summary |"]
+        );
+        assert_eq!(
+            offers(":diff src/ma|"),
+            [":diff src/main.rs |", ":diff src/math.rs |"]
+        );
     }
 }

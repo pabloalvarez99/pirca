@@ -19,14 +19,20 @@
 /// counts from 1.
 #[cfg(debug_assertions)]
 pub fn point(name: &str, visit: usize) {
-    let asked = |variable: &str| std::env::var(variable).is_ok_and(|wanted| wanted == name || wanted == format!("{name}:{visit}"));
+    let asked = |variable: &str| {
+        std::env::var(variable)
+            .is_ok_and(|wanted| wanted == name || wanted == format!("{name}:{visit}"))
+    };
     if asked("PIRCA_CRASH_AT") {
         eprintln!("pirca: stopping at crash point {name}, as PIRCA_CRASH_AT asks");
         std::process::abort();
     }
     if asked("PIRCA_TERM_AT") {
         eprintln!("pirca: telling itself to stop at {name}, as PIRCA_TERM_AT asks");
-        let _ = crate::sys::send_signal(crate::sys::Pid(std::process::id() as i32), crate::sys::SIGTERM);
+        let _ = crate::sys::send_signal(
+            crate::sys::Pid(std::process::id() as i32),
+            crate::sys::SIGTERM,
+        );
     }
 }
 

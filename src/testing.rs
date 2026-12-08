@@ -18,10 +18,16 @@ pub struct TempDir {
 impl TempDir {
     pub fn new(label: &str) -> TempDir {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let name = format!("pirca-test-{label}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            "pirca-test-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         let path = std::env::temp_dir().join(name);
         fs::create_dir_all(&path).unwrap();
-        TempDir { path: path.canonicalize().unwrap() }
+        TempDir {
+            path: path.canonicalize().unwrap(),
+        }
     }
 
     pub fn path(&self) -> &Path {

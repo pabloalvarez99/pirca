@@ -56,7 +56,17 @@ impl Wire {
     }
 
     fn to(to_client: File) -> Wire {
-        Wire { to_client, buffer: vec![0; 64 * 1024], partial: Vec::new(), skipping: false, waiting: VecDeque::new(), ended: false, deaf: false, running: None, taken_back: false }
+        Wire {
+            to_client,
+            buffer: vec![0; 64 * 1024],
+            partial: Vec::new(),
+            skipping: false,
+            waiting: VecDeque::new(),
+            ended: false,
+            deaf: false,
+            running: None,
+            taken_back: false,
+        }
     }
 
     /// The next line that the server has to answer or act on. Waits for one. `None` means
@@ -124,7 +134,10 @@ impl Wire {
             bytes = &bytes[end + 1..];
             let line = std::mem::take(&mut self.partial);
             if std::mem::take(&mut self.skipping) {
-                self.waiting.push_back(Incoming::Malformed(format!("a message can be {} MiB long at most", LONGEST_LINE >> 20)));
+                self.waiting.push_back(Incoming::Malformed(format!(
+                    "a message can be {} MiB long at most",
+                    LONGEST_LINE >> 20
+                )));
             } else {
                 self.arrived(&line);
             }
@@ -140,7 +153,8 @@ impl Wire {
     /// whatever else is going on. Everything else waits for its turn.
     fn arrived(&mut self, line: &[u8]) {
         let Ok(text) = std::str::from_utf8(line) else {
-            self.waiting.push_back(Incoming::Malformed("the line is not valid UTF-8".into()));
+            self.waiting
+                .push_back(Incoming::Malformed("the line is not valid UTF-8".into()));
             return;
         };
         if text.trim().is_empty() {
@@ -153,10 +167,16 @@ impl Wire {
                 return;
             }
         };
-        match (message.get("method").and_then(Json::as_str), id_of(&message)) {
+        match (
+            message.get("method").and_then(Json::as_str),
+            id_of(&message),
+        ) {
             (Some("ping"), Some(id)) => self.send(&result(id, Json::Object(Vec::new()))),
             (Some("notifications/cancelled"), _) => {
-                if let Some(id) = message.get("params").and_then(|params| params.get("requestId")) {
+                if let Some(id) = message
+                    .get("params")
+                    .and_then(|params| params.get("requestId"))
+                {
                     self.take_back(id);
                 }
             }
@@ -198,18 +218,27 @@ impl Caller for Wire {
 
 /// The id of a request. A notification has none, and nothing else is a valid one.
 pub fn id_of(message: &Json) -> Option<&Json> {
-    message.get("id").filter(|id| id.as_str().is_some() || id.as_i64().is_some())
+    message
+        .get("id")
+        .filter(|id| id.as_str().is_some() || id.as_i64().is_some())
 }
 
 pub fn result(id: &Json, result: Json) -> Json {
-    Json::object([("jsonrpc", "2.0".into()), ("id", id.clone()), ("result", result)])
+    Json::object([
+        ("jsonrpc", "2.0".into()),
+        ("id", id.clone()),
+        ("result", result),
+    ])
 }
 
 /// An error answer. Without an id when the request's own could not be read.
 pub fn failure(id: Option<&Json>, code: i64, message: &str) -> Json {
     let mut fields = vec![("jsonrpc", Json::from("2.0"))];
     fields.extend(id.map(|id| ("id", id.clone())));
-    fields.push(("error", Json::object([("code", code.into()), ("message", message.into())])));
+    fields.push((
+        "error",
+        Json::object([("code", code.into()), ("message", message.into())]),
+    ));
     Json::object(fields)
 }
 
@@ -237,10 +266,19 @@ mod tests {
         for chunk in text.as_bytes().chunks(5) {
             wire.take(chunk);
         }
-        assert_eq!(wire.waiting.drain(..).collect::<Vec<_>>(), [message(r#"{"id":1,"method":"a"}"#), message(r#"{"id":2,"method":"b"}"#)]);
+        assert_eq!(
+            wire.waiting.drain(..).collect::<Vec<_>>(),
+            [
+                message(r#"{"id":1,"method":"a"}"#),
+                message(r#"{"id":2,"method":"b"}"#)
+            ]
+        );
         // The rest of the third line arrives later.
         wire.take(b"\"method\":\"c\"}\n");
-        assert_eq!(wire.waiting.pop_front(), Some(message(r#"{"id":3,"method":"c"}"#)));
+        assert_eq!(
+            wire.waiting.pop_front(),
+            Some(message(r#"{"id":3,"method":"c"}"#))
+        );
     }
 
     #[test]
@@ -248,9 +286,18 @@ mod tests {
         let dir = TempDir::new("wire");
         let (mut wire, _) = wire(&dir);
         wire.take(b"{oops\n\xff\xfe\n{\"id\":1,\"method\":\"a\"}\n");
-        assert!(matches!(wire.waiting.pop_front(), Some(Incoming::Malformed(_))));
-        assert_eq!(wire.waiting.pop_front(), Some(Incoming::Malformed("the line is not valid UTF-8".into())));
-        assert_eq!(wire.waiting.pop_front(), Some(message(r#"{"id":1,"method":"a"}"#)));
+        assert!(matches!(
+            wire.waiting.pop_front(),
+            Some(Incoming::Malformed(_))
+        ));
+        assert_eq!(
+            wire.waiting.pop_front(),
+            Some(Incoming::Malformed("the line is not valid UTF-8".into()))
+        );
+        assert_eq!(
+            wire.waiting.pop_front(),
+            Some(message(r#"{"id":1,"method":"a"}"#))
+        );
     }
 
     #[test]
@@ -261,10 +308,22 @@ mod tests {
         for _ in 0..(LONGEST_LINE >> 20) + 2 {
             wire.take(&chunk);
         }
-        assert!(wire.partial.len() <= 2 << 20, "the long line is not kept: {}", wire.partial.len());
+        assert!(
+            wire.partial.len() <= 2 << 20,
+            "the long line is not kept: {}",
+            wire.partial.len()
+        );
         wire.take(b"\n{\"id\":1,\"method\":\"a\"}\n");
-        assert_eq!(wire.waiting.pop_front(), Some(Incoming::Malformed("a message can be 16 MiB long at most".into())));
-        assert_eq!(wire.waiting.pop_front(), Some(message(r#"{"id":1,"method":"a"}"#)));
+        assert_eq!(
+            wire.waiting.pop_front(),
+            Some(Incoming::Malformed(
+                "a message can be 16 MiB long at most".into()
+            ))
+        );
+        assert_eq!(
+            wire.waiting.pop_front(),
+            Some(message(r#"{"id":1,"method":"a"}"#))
+        );
     }
 
     #[test]
@@ -272,7 +331,10 @@ mod tests {
         let dir = TempDir::new("wire");
         let (mut wire, answers) = wire(&dir);
         wire.take(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}\n");
-        assert_eq!(fs::read_to_string(&answers).unwrap(), "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}\n");
+        assert_eq!(
+            fs::read_to_string(&answers).unwrap(),
+            "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}\n"
+        );
         assert_eq!(wire.waiting.len(), 1);
     }
 
@@ -285,8 +347,15 @@ mod tests {
         assert_eq!(wire.called_off(), None);
 
         wire.take(b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":8}}\n");
-        assert_eq!(wire.called_off(), None, "the call that waits was taken back, not the one that runs");
-        assert_eq!(wire.waiting.iter().collect::<Vec<_>>(), [&message(r#"{"id":9,"method":"tools/call"}"#)]);
+        assert_eq!(
+            wire.called_off(),
+            None,
+            "the call that waits was taken back, not the one that runs"
+        );
+        assert_eq!(
+            wire.waiting.iter().collect::<Vec<_>>(),
+            [&message(r#"{"id":9,"method":"tools/call"}"#)]
+        );
 
         wire.take(b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7,\"reason\":\"the user pressed stop\"}}\n");
         assert_eq!(wire.called_off(), Some(sys::SIGINT));
@@ -297,8 +366,14 @@ mod tests {
 
     #[test]
     fn an_error_answer_has_no_id_when_the_request_had_none_to_read() {
-        assert_eq!(failure(None, PARSE_ERROR, "no").to_string(), r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"no"}}"#);
-        assert_eq!(failure(Some(&Json::from("a")), METHOD_NOT_FOUND, "no").to_string(), r#"{"jsonrpc":"2.0","id":"a","error":{"code":-32601,"message":"no"}}"#);
+        assert_eq!(
+            failure(None, PARSE_ERROR, "no").to_string(),
+            r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"no"}}"#
+        );
+        assert_eq!(
+            failure(Some(&Json::from("a")), METHOD_NOT_FOUND, "no").to_string(),
+            r#"{"jsonrpc":"2.0","id":"a","error":{"code":-32601,"message":"no"}}"#
+        );
         assert_eq!(id_of(&Json::parse(r#"{"id":null}"#).unwrap()), None);
         assert_eq!(id_of(&Json::parse(r#"{"id":1.5}"#).unwrap()), None);
     }

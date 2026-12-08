@@ -30,14 +30,29 @@ pub struct Vt {
 fn columns(ch: char) -> usize {
     match ch as u32 {
         0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
-        0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD => 2,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFF00..=0xFF60
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
         _ => 1,
     }
 }
 
 impl Vt {
     pub fn new(cols: usize, rows: usize) -> Vt {
-        Vt { cols, grid: vec![vec![' '; cols]; rows], row: 0, col: 0, wrap_pending: false, partial: Vec::new(), scrolled: 0, bells: 0 }
+        Vt {
+            cols,
+            grid: vec![vec![' '; cols]; rows],
+            row: 0,
+            col: 0,
+            wrap_pending: false,
+            partial: Vec::new(),
+            scrolled: 0,
+            bells: 0,
+        }
     }
 
     /// Row and column of the cursor, from the top left of the screen.
@@ -47,7 +62,16 @@ impl Vt {
 
     /// The rows of the screen, without the spaces at their ends.
     pub fn lines(&self) -> Vec<String> {
-        self.grid.iter().map(|row| row.iter().filter(|ch| **ch != CONTINUES).collect::<String>().trim_end().to_string()).collect()
+        self.grid
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter(|ch| **ch != CONTINUES)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 
     /// The screen as one text, without the empty rows at its end.
@@ -73,7 +97,9 @@ impl Vt {
             0x1b => match partial.get(1) {
                 None => self.partial = partial,
                 Some(b'[') => match partial.last() {
-                    Some(last @ 0x40..=0x7e) if partial.len() > 2 => self.control(&partial[2..partial.len() - 1], *last),
+                    Some(last @ 0x40..=0x7e) if partial.len() > 2 => {
+                        self.control(&partial[2..partial.len() - 1], *last)
+                    }
                     _ => self.partial = partial,
                 },
                 // Any other escape is two bytes long and means nothing here.
@@ -133,7 +159,11 @@ impl Vt {
     }
 
     fn control(&mut self, parameters: &[u8], last: u8) {
-        let count = std::str::from_utf8(parameters).ok().and_then(|text| text.parse::<usize>().ok()).unwrap_or(1).max(1);
+        let count = std::str::from_utf8(parameters)
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
         self.wrap_pending &= !matches!(last, b'A' | b'B' | b'C' | b'D' | b'H');
         match last {
             b'A' => self.row = self.row.saturating_sub(count),
@@ -144,7 +174,9 @@ impl Vt {
             b'J' if parameters == b"2" => self.grid.iter_mut().for_each(|row| row.fill(' ')),
             b'J' => {
                 self.grid[self.row][self.col..].fill(' ');
-                self.grid[self.row + 1..].iter_mut().for_each(|row| row.fill(' '));
+                self.grid[self.row + 1..]
+                    .iter_mut()
+                    .for_each(|row| row.fill(' '));
             }
             b'K' => self.grid[self.row][self.col..].fill(' '),
             _ => {}

@@ -22,7 +22,14 @@ find . -name .git -prune -o -type f -exec sha256sum {} + | LC_ALL=C sort"#;
 
 const DIRS: &[&str] = &["", "d/", "d/e/", "f/", "sp ace/"];
 const NAMES: &[&str] = &["a", "b", "c", "ñu", "x y"];
-const TEXTS: &[&str] = &["", "one\\ntwo\\nthree\\n", "one\\n2\\nthree\\n", "one\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\neight\\nnine\\nten\\n", "one\\ntwo\\nTHREE\\nfour\\nfive\\nsix\\nseven\\neight\\nnine\\n10\\n", "no newline at the end"];
+const TEXTS: &[&str] = &[
+    "",
+    "one\\ntwo\\nthree\\n",
+    "one\\n2\\nthree\\n",
+    "one\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\neight\\nnine\\nten\\n",
+    "one\\ntwo\\nTHREE\\nfour\\nfive\\nsix\\nseven\\neight\\nnine\\n10\\n",
+    "no newline at the end",
+];
 const BINARY: &[&str] = &["\\000\\001\\002binary", "\\377\\376\\000"];
 
 /// What the generator may use. A patch cannot carry everything a commit can.
@@ -73,7 +80,10 @@ fn operation(random: &mut Random, limits: Limits) -> String {
     let (pipe, closed_dir) = (extra(limits.pipes), extra(limits.odd_modes));
     match random.below(kinds) {
         // Nothing writes to a named pipe: with no reader, opening one waits forever.
-        0..=2 => format!("mkdir -p {}; [ -p {qa} ] || printf '{text}' > {qa}", parent(&a)),
+        0..=2 => format!(
+            "mkdir -p {}; [ -p {qa} ] || printf '{text}' > {qa}",
+            parent(&a)
+        ),
         3 => format!("[ -p {qa} ] || printf '{text}' >> {qa}"),
         4 => format!("rm -f {qa}"),
         5 => format!("rm -rf {d}"),
@@ -81,17 +91,26 @@ fn operation(random: &mut Random, limits: Limits) -> String {
         7 => format!("rm -rf {qa}; mkdir -p {qa}; printf '{text}' > {qa}/inner"),
         8 => format!("rm -rf {d}; printf '{text}' > {d}"),
         9 => format!("mv -f {qa} {qb}"),
-        10 => format!("ln -sfn {} {qa}", quoted(random.pick(&["a", "d", "../b", "/nowhere"]))),
+        10 => format!(
+            "ln -sfn {} {qa}",
+            quoted(random.pick(&["a", "d", "../b", "/nowhere"]))
+        ),
         // With every mode allowed, the path may be a directory that then cannot be entered.
         // A patch carries no directory modes, so the patch test changes files only.
-        11 if limits.odd_modes => format!("chmod {} {qa}", random.pick(&["644", "600", "755", "444", "400", "700"])),
+        11 if limits.odd_modes => format!(
+            "chmod {} {qa}",
+            random.pick(&["644", "600", "755", "444", "400", "700"])
+        ),
         11 => format!("[ -f {qa} ] && chmod {} {qa}", random.pick(&["644", "755"])),
         12 => format!("[ -p {qa} ] || cp -r {d} {qa}"),
         13 => format!("[ -f {qa} ] && cat {qa} > {qa}.tmp && mv {qa}.tmp {qa}"),
         kind if Some(kind) == pipe => format!("mkfifo {qa}"),
         // A directory its own owner cannot enter, list or write to, often with files that
         // earlier lines of the same step put in it.
-        kind if Some(kind) == closed_dir => format!("chmod {} {d}", random.pick(&["000", "644", "500", "300", "755"])),
+        kind if Some(kind) == closed_dir => format!(
+            "chmod {} {d}",
+            random.pick(&["000", "644", "500", "300", "755"])
+        ),
         kind => unreachable!("operation {kind} of {kinds}"),
     }
 }
@@ -103,16 +122,26 @@ fn random_session(sandbox: &Sandbox, seed: u64, limits: Limits, listing: &str) -
     for _ in 0..random.below(8) {
         let path = file(&mut random);
         let text = random.pick(TEXTS).replace("\\n", "\n");
-        if !sandbox.root.join(&path).is_dir() && path.rsplit_once('/').is_none_or(|(parent, _)| !sandbox.root.join(parent).is_file()) {
+        if !sandbox.root.join(&path).is_dir()
+            && path
+                .rsplit_once('/')
+                .is_none_or(|(parent, _)| !sandbox.root.join(parent).is_file())
+        {
             sandbox.write(&path, &text);
         }
     }
 
     let mut steps = 0;
     for _ in 0..limits.steps.0 + random.below(limits.steps.1) {
-        let script: Vec<String> = (0..1 + random.below(7)).map(|_| operation(&mut random, limits)).collect();
+        let script: Vec<String> = (0..1 + random.below(7))
+            .map(|_| operation(&mut random, limits))
+            .collect();
         let output = sandbox.step(&format!("{{ {}\n}} 2>/dev/null; true", script.join("\n")));
-        assert!(output.status.success(), "seed {seed}: the step could not run\n{}", text(&output.stderr));
+        assert!(
+            output.status.success(),
+            "seed {seed}: the step could not run\n{}",
+            text(&output.stderr)
+        );
         steps += 1;
         if random.chance(25) {
             sandbox.ok(&["undo"]);
@@ -130,7 +159,11 @@ fn random_session(sandbox: &Sandbox, seed: u64, limits: Limits, listing: &str) -
 /// The seeds a test runs. `PIRCA_MODEL_SEEDS` says how many, counted from `first`.
 /// `PIRCA_MODEL_SEED` names a single one, which is how a failure is run again.
 fn seeds(first: u64) -> std::ops::Range<u64> {
-    let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse::<u64>().ok());
+    let number = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+    };
     match number("PIRCA_MODEL_SEED") {
         Some(seed) => seed..seed + 1,
         None => first..first + number("PIRCA_MODEL_SEEDS").unwrap_or(12),
@@ -139,7 +172,12 @@ fn seeds(first: u64) -> std::ops::Range<u64> {
 
 #[test]
 fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
-    let limits = Limits { binary: true, pipes: true, odd_modes: true, steps: (2, 5) };
+    let limits = Limits {
+        binary: true,
+        pipes: true,
+        odd_modes: true,
+        steps: (2, 5),
+    };
     for seed in seeds(0) {
         let sandbox = Sandbox::new("model");
         let in_jail = random_session(&sandbox, seed, limits, LISTING);
@@ -147,13 +185,24 @@ fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
         // is made with everything opened up, on a fork, and the head to commit keeps its modes.
         let opened = format!("chmod -R u+rwX . 2>/dev/null; {LISTING}");
         sandbox.ok(&["fork", "opened"]);
-        let opened_in_jail = text(&sandbox.pirca(&["run", "--head", "opened", "--", "sh", "-c", &opened]).stdout);
+        let opened_in_jail = text(
+            &sandbox
+                .pirca(&["run", "--head", "opened", "--", "sh", "-c", &opened])
+                .stdout,
+        );
         let summary = sandbox.ok(&["diff", "--summary"]);
         sandbox.ok(&["commit"]);
         let real = sandbox.outside(&sandbox.root, LISTING);
         assert_eq!(in_jail, real, "seed {seed}: the commit wrote something other than what the jail showed. The changes were:\n{summary}");
-        assert_eq!(opened_in_jail, sandbox.outside(&sandbox.root, &opened), "seed {seed}: the same, with every directory opened up. The changes were:\n{summary}");
-        assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"), "seed {seed}: the workspace is gone after the commit");
+        assert_eq!(
+            opened_in_jail,
+            sandbox.outside(&sandbox.root, &opened),
+            "seed {seed}: the same, with every directory opened up. The changes were:\n{summary}"
+        );
+        assert!(
+            sandbox.ok(&["ls"]).starts_with("no open workspaces"),
+            "seed {seed}: the workspace is gone after the commit"
+        );
     }
 }
 
@@ -164,7 +213,12 @@ fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
 /// what it should.
 #[test]
 fn a_squash_shows_what_the_layers_it_stands_for_show() {
-    let limits = Limits { binary: true, pipes: true, odd_modes: true, steps: (5, 8) };
+    let limits = Limits {
+        binary: true,
+        pipes: true,
+        odd_modes: true,
+        steps: (5, 8),
+    };
     let mut squashed = 0;
     for seed in seeds(200) {
         let mut sandbox = Sandbox::new("squash");
@@ -173,12 +227,20 @@ fn a_squash_shows_what_the_layers_it_stands_for_show() {
         let on_a_squash = random_session(&sandbox, seed, limits, LISTING);
 
         sandbox.ok(&["fork", "plain"]);
-        let layer_by_layer = sandbox.command(&["run", "--head", "plain", "--", "sh", "-c", LISTING]).env_remove("PIRCA_SQUASH").output().unwrap();
+        let layer_by_layer = sandbox
+            .command(&["run", "--head", "plain", "--", "sh", "-c", LISTING])
+            .env_remove("PIRCA_SQUASH")
+            .output()
+            .unwrap();
         assert_eq!(on_a_squash, text(&layer_by_layer.stdout), "seed {seed}, PIRCA_SQUASH={setting}: the squash does not show what its layers show\n{}", sandbox.ok(&["log"]));
 
         // pirca's own check of a squash: every path in it is what the manifests say.
         let verified = sandbox.pirca(&["verify"]);
-        assert!(verified.status.success(), "seed {seed}, PIRCA_SQUASH={setting}:\n{}", text(&verified.stdout));
+        assert!(
+            verified.status.success(),
+            "seed {seed}, PIRCA_SQUASH={setting}:\n{}",
+            text(&verified.stdout)
+        );
         squashed += usize::from(text(&verified.stdout).contains("\nsquash "));
 
         sandbox.ok(&["drop", "plain"]);
@@ -187,16 +249,28 @@ fn a_squash_shows_what_the_layers_it_stands_for_show() {
     }
     // A session can end on a state with few layers. Most do not.
     let sessions = seeds(200).count();
-    assert!(sessions < 8 || squashed * 2 > sessions, "only {squashed} of {sessions} sessions ended on a squash, so this test checks little");
+    assert!(
+        sessions < 8 || squashed * 2 > sessions,
+        "only {squashed} of {sessions} sessions ended on a squash, so this test checks little"
+    );
 }
 
 #[test]
 fn the_patch_applied_by_git_gives_what_the_jail_showed() {
-    if std::process::Command::new("git").arg("--version").output().is_err() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("skipped: git is not installed");
         return;
     }
-    let limits = Limits { binary: false, pipes: false, odd_modes: false, steps: (2, 5) };
+    let limits = Limits {
+        binary: false,
+        pipes: false,
+        odd_modes: false,
+        steps: (2, 5),
+    };
     for seed in seeds(100) {
         let sandbox = Sandbox::new("patch");
         let in_jail = random_session(&sandbox, seed, limits, PATCH_LISTING);
@@ -210,9 +284,16 @@ fn the_patch_applied_by_git_gives_what_the_jail_showed() {
         // directories. The patch is then empty, and git calls an empty patch an error.
         if !patch.is_empty() {
             let applied = sandbox.outside(&copy, "git init -q . && git apply --whitespace=nowarn ../changes.patch 2>&1; echo status=$?");
-            assert!(applied.ends_with("status=0\n"), "seed {seed}: git refused the patch: {applied}\n{patch}");
+            assert!(
+                applied.ends_with("status=0\n"),
+                "seed {seed}: git refused the patch: {applied}\n{patch}"
+            );
         }
-        assert_eq!(in_jail, sandbox.outside(&copy, PATCH_LISTING), "seed {seed}: the patch does not describe the jail's state\n{patch}");
+        assert_eq!(
+            in_jail,
+            sandbox.outside(&copy, PATCH_LISTING),
+            "seed {seed}: the patch does not describe the jail's state\n{patch}"
+        );
         sandbox.ok(&["discard"]);
     }
 }

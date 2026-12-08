@@ -56,7 +56,18 @@ const TRUNCATE: u64 = 1 << 14;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 
 /// Everything that changes a tree: what its files hold, and which names are in it.
-const CHANGE_TREE: u64 = WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR | MAKE_REG | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM | REFER | TRUNCATE;
+const CHANGE_TREE: u64 = WRITE_FILE
+    | REMOVE_DIR
+    | REMOVE_FILE
+    | MAKE_CHAR
+    | MAKE_DIR
+    | MAKE_REG
+    | MAKE_SOCK
+    | MAKE_FIFO
+    | MAKE_BLOCK
+    | MAKE_SYM
+    | REFER
+    | TRUNCATE;
 /// Changing what the files that are there hold.
 const WRITE_FILES: u64 = WRITE_FILE | TRUNCATE;
 
@@ -91,7 +102,10 @@ impl Support {
 
 pub fn support() -> Support {
     match sys::landlock_abi() {
-        Some(version) if version >= 2 => Support::Writes { version, sockets: version >= 6 },
+        Some(version) if version >= 2 => Support::Writes {
+            version,
+            sockets: version >= 6,
+        },
         version => Support::None { version },
     }
 }
@@ -111,19 +125,41 @@ pub(super) struct Refused {
 /// `None` when the kernel cannot do it. Any other failure is an error, and the command must
 /// not run: a fence that is thought to be there and is not is worse than none.
 pub(super) fn raise(spec: &Spec) -> Result<Option<Fence>, Refused> {
-    let Support::Writes { version, sockets } = support() else { return Ok(None) };
-    let handled = if version >= 3 { CHANGE_TREE } else { CHANGE_TREE & !TRUNCATE };
-    let scoped = if sockets { SCOPE_ABSTRACT_UNIX_SOCKET } else { 0 };
-    let rules = sys::landlock_create(handled, 0, scoped).map_err(|error| Refused { place: "the rule set".into(), error })?;
+    let Support::Writes { version, sockets } = support() else {
+        return Ok(None);
+    };
+    let handled = if version >= 3 {
+        CHANGE_TREE
+    } else {
+        CHANGE_TREE & !TRUNCATE
+    };
+    let scoped = if sockets {
+        SCOPE_ABSTRACT_UNIX_SOCKET
+    } else {
+        0
+    };
+    let rules = sys::landlock_create(handled, 0, scoped).map_err(|error| Refused {
+        place: "the rule set".into(),
+        error,
+    })?;
 
     let at = |path: &Path, may: u64| {
-        let refused = |error| Refused { place: path.display().to_string(), error };
+        let refused = |error| Refused {
+            place: path.display().to_string(),
+            error,
+        };
         let place = sys::open_location(path).map_err(refused)?;
         allow(&rules, handled, place.as_fd(), may).map_err(refused)
     };
     for mount in &spec.mounts {
         match mount {
-            Mount::Bind { target, writable: true, .. } | Mount::Tmpfs { target, .. } | Mount::Overlay { target, .. } => at(target, CHANGE_TREE)?,
+            Mount::Bind {
+                target,
+                writable: true,
+                ..
+            }
+            | Mount::Tmpfs { target, .. }
+            | Mount::Overlay { target, .. } => at(target, CHANGE_TREE)?,
             Mount::Dev { .. } => {
                 for name in DEVICES {
                     at(&Path::new("/dev").join(name), WRITE_FILES)?;
@@ -132,14 +168,23 @@ pub(super) fn raise(spec: &Spec) -> Result<Option<Fence>, Refused> {
                 at(Path::new("/dev/shm"), CHANGE_TREE)?;
             }
             Mount::Proc => at(Path::new("/proc"), WRITE_FILES)?,
-            Mount::Bind { writable: false, .. } | Mount::Symlink { .. } | Mount::Mask { .. } | Mount::Sys => {}
+            Mount::Bind {
+                writable: false, ..
+            }
+            | Mount::Symlink { .. }
+            | Mount::Mask { .. }
+            | Mount::Sys => {}
         }
     }
 
     // A terminal or a file that the command was given as its input or output is not in the
     // view, and the command can still name it: /dev/stderr leads to it. Scripts write their
     // errors that way. A pipe needs no rule, and the kernel says so by refusing to make one.
-    for (name, stream) in [("standard input", io::stdin().as_fd()), ("standard output", io::stdout().as_fd()), ("standard error", io::stderr().as_fd())] {
+    for (name, stream) in [
+        ("standard input", io::stdin().as_fd()),
+        ("standard output", io::stdout().as_fd()),
+        ("standard error", io::stderr().as_fd()),
+    ] {
         let given = (|| {
             // A directory that came in as input is not a tree the command was given to change.
             if is_dir(stream)? {
@@ -148,7 +193,12 @@ pub(super) fn raise(spec: &Spec) -> Result<Option<Fence>, Refused> {
             allow(&rules, handled, stream, WRITE_FILES)
         })();
         match given {
-            Err(error) if error.raw_os_error() != Some(sys::EBADFD) => return Err(Refused { place: name.into(), error }),
+            Err(error) if error.raw_os_error() != Some(sys::EBADFD) => {
+                return Err(Refused {
+                    place: name.into(),
+                    error,
+                })
+            }
             _ => {}
         }
     }
@@ -156,13 +206,19 @@ pub(super) fn raise(spec: &Spec) -> Result<Option<Fence>, Refused> {
 }
 
 fn is_dir(place: BorrowedFd) -> io::Result<bool> {
-    Ok(fs::File::from(place.try_clone_to_owned()?).metadata()?.is_dir())
+    Ok(fs::File::from(place.try_clone_to_owned()?)
+        .metadata()?
+        .is_dir())
 }
 
 /// Adds the rule that `may` can be done at `place` and, when it is a directory, under it.
 fn allow(rules: &OwnedFd, handled: u64, place: BorrowedFd, may: u64) -> io::Result<()> {
     // A rule on one file can only be about what that file holds.
-    let may = if is_dir(place)? { may } else { may & WRITE_FILES };
+    let may = if is_dir(place)? {
+        may
+    } else {
+        may & WRITE_FILES
+    };
     match may & handled {
         0 => Ok(()),
         may => sys::landlock_allow_path(rules.as_fd(), place, may),

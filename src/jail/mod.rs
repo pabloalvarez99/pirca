@@ -46,20 +46,40 @@ pub struct Spec {
 #[derive(Clone, Debug)]
 pub enum Mount {
     /// A host file or directory, with everything mounted below it.
-    Bind { source: PathBuf, target: PathBuf, writable: bool },
+    Bind {
+        source: PathBuf,
+        target: PathBuf,
+        writable: bool,
+    },
     /// A writable view of `base` whose changes land in `scratch/upper` and never in `base`.
     /// `lower_names` are directories inside `lower_dir`, newest first, each holding what an
     /// earlier step changed. `squash` is a directory that goes under all of them and holds
     /// what the steps before those changed. `scratch` must contain two directories: `upper`,
     /// which may hold what an earlier mount of the same view wrote, and `work`, which must be
     /// empty.
-    Overlay { target: PathBuf, base: PathBuf, lower_dir: PathBuf, lower_names: Vec<String>, squash: Option<PathBuf>, scratch: PathBuf },
+    Overlay {
+        target: PathBuf,
+        base: PathBuf,
+        lower_dir: PathBuf,
+        lower_names: Vec<String>,
+        squash: Option<PathBuf>,
+        scratch: PathBuf,
+    },
     /// An empty in-memory filesystem.
-    Tmpfs { target: PathBuf, size_mb: u32, mode: u32 },
-    Symlink { target: PathBuf, points_to: PathBuf },
+    Tmpfs {
+        target: PathBuf,
+        size_mb: u32,
+        mode: u32,
+    },
+    Symlink {
+        target: PathBuf,
+        points_to: PathBuf,
+    },
     /// Hides whatever is at `target`: a directory becomes empty, a file becomes `/dev/null`.
     /// A target that does not exist is skipped.
-    Mask { target: PathBuf },
+    Mask {
+        target: PathBuf,
+    },
     /// A fresh `/proc` that shows only the jail's processes. The parts of it that speak for
     /// the whole machine are read-only, and the two that name what is outside are hidden.
     Proc,
@@ -67,14 +87,20 @@ pub enum Mount {
     Sys,
     /// A minimal `/dev`: null, zero, full, random, urandom, tty, its own pseudo terminals and
     /// an in-memory `/dev/shm` of the given size.
-    Dev { shm_mb: u32 },
+    Dev {
+        shm_mb: u32,
+    },
 }
 
 impl Mount {
     /// Where in the jail this mount goes, for the kinds that are placed by path.
     pub fn target(&self) -> Option<&std::path::Path> {
         match self {
-            Mount::Bind { target, .. } | Mount::Overlay { target, .. } | Mount::Tmpfs { target, .. } | Mount::Symlink { target, .. } | Mount::Mask { target } => Some(target),
+            Mount::Bind { target, .. }
+            | Mount::Overlay { target, .. }
+            | Mount::Tmpfs { target, .. }
+            | Mount::Symlink { target, .. }
+            | Mount::Mask { target } => Some(target),
             Mount::Proc | Mount::Sys | Mount::Dev { .. } => None,
         }
     }
@@ -187,7 +213,12 @@ pub struct Outcome {
     pub side_channel: Vec<u8>,
 }
 
-const NAMESPACES: u64 = sys::CLONE_NEWUSER | sys::CLONE_NEWNS | sys::CLONE_NEWPID | sys::CLONE_NEWIPC | sys::CLONE_NEWUTS | sys::CLONE_NEWCGROUP;
+const NAMESPACES: u64 = sys::CLONE_NEWUSER
+    | sys::CLONE_NEWNS
+    | sys::CLONE_NEWPID
+    | sys::CLONE_NEWIPC
+    | sys::CLONE_NEWUTS
+    | sys::CLONE_NEWCGROUP;
 
 /// How long the jail gets to exit after it is asked to, before everything in it is killed.
 const GRACE: Duration = Duration::from_secs(2);
@@ -208,13 +239,23 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
     }
 
     let (report_rx, report_tx) = std::io::pipe()?;
-    let (side_rx, side_tx) = if exec.side_channel { Some(std::io::pipe()?).unzip() } else { (None, None) };
+    let (side_rx, side_tx) = if exec.side_channel {
+        Some(std::io::pipe()?).unzip()
+    } else {
+        (None, None)
+    };
     let (out_rx, out_tx, err_rx, err_tx, null) = match exec.stdio {
         Stdio::Inherit => (None, None, None, None, None),
         Stdio::Capture => {
             let (out_rx, out_tx) = std::io::pipe()?;
             let (err_rx, err_tx) = std::io::pipe()?;
-            (Some(out_rx), Some(out_tx), Some(err_rx), Some(err_tx), Some(std::fs::File::open("/dev/null")?))
+            (
+                Some(out_rx),
+                Some(out_tx),
+                Some(err_rx),
+                Some(err_tx),
+                Some(std::fs::File::open("/dev/null")?),
+            )
         }
     };
 
@@ -226,14 +267,35 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
     std::io::stdout().flush().ok();
     std::io::stderr().flush().ok();
 
-    let identity = init::Identity { uid: sys::uid(), gid: sys::gid() };
-    let flags = NAMESPACES | if spec.network == Network::Isolated { sys::CLONE_NEWNET } else { 0 };
+    let identity = init::Identity {
+        uid: sys::uid(),
+        gid: sys::gid(),
+    };
+    let flags = NAMESPACES
+        | if spec.network == Network::Isolated {
+            sys::CLONE_NEWNET
+        } else {
+            0
+        };
     let started = Instant::now();
-    let forked = sys::clone3(flags).map_err(|error| namespace_failure("create the jail's namespaces", error));
+    let forked = sys::clone3(flags)
+        .map_err(|error| namespace_failure("create the jail's namespaces", error));
     let (pid, pidfd) = match forked {
         Ok(sys::Fork::Child) => {
-            let stdio = [null.map(OwnedFd::from), out_tx.map(OwnedFd::from), err_tx.map(OwnedFd::from)];
-            init::main(spec, exec, identity, sys::starting_signal_mask(), stdio, side_tx.map(OwnedFd::from), report_tx.into())
+            let stdio = [
+                null.map(OwnedFd::from),
+                out_tx.map(OwnedFd::from),
+                err_tx.map(OwnedFd::from),
+            ];
+            init::main(
+                spec,
+                exec,
+                identity,
+                sys::starting_signal_mask(),
+                stdio,
+                side_tx.map(OwnedFd::from),
+                report_tx.into(),
+            )
         }
         Ok(sys::Fork::Parent { pid, pidfd }) => (pid, pidfd),
         Err(error) => {
@@ -254,7 +316,12 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
         report: Vec::new(),
         side_channel: Vec::new(),
     };
-    let streams = [out_rx.map(OwnedFd::from), err_rx.map(OwnedFd::from), side_rx.map(OwnedFd::from), Some(report_rx.into())];
+    let streams = [
+        out_rx.map(OwnedFd::from),
+        err_rx.map(OwnedFd::from),
+        side_rx.map(OwnedFd::from),
+        Some(report_rx.into()),
+    ];
     let waited = watch.until_exit(&pidfd, &signals, &streams, sink);
     sys::set_signal_mask(&previous_mask)?;
     let (status, rusage) = waited?;
@@ -265,12 +332,30 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
     }
     let exit = match (watch.forced, report.lines().last()) {
         (Some(forced), _) => forced,
-        (None, Some(line)) if line.starts_with("X\t") => Exit::Code(line[2..].parse().unwrap_or(255)),
-        (None, Some(line)) if line.starts_with("S\t") => Exit::Signal(line[2..].parse().unwrap_or(0)),
-        (None, _) => return Err(Error::new(Kind::Jail, format!("the jail's init process ended without a report ({status:?})"))),
+        (None, Some(line)) if line.starts_with("X\t") => {
+            Exit::Code(line[2..].parse().unwrap_or(255))
+        }
+        (None, Some(line)) if line.starts_with("S\t") => {
+            Exit::Signal(line[2..].parse().unwrap_or(0))
+        }
+        (None, _) => {
+            return Err(Error::new(
+                Kind::Jail,
+                format!("the jail's init process ended without a report ({status:?})"),
+            ))
+        }
     };
-    let usage = Usage { wall_ms: started.elapsed().as_millis() as u64, user_ms: rusage.user_ms, system_ms: rusage.system_ms, max_rss_kb: rusage.max_rss_kb };
-    Ok(Outcome { exit, usage, side_channel: watch.side_channel })
+    let usage = Usage {
+        wall_ms: started.elapsed().as_millis() as u64,
+        user_ms: rusage.user_ms,
+        system_ms: rusage.system_ms,
+        max_rss_kb: rusage.max_rss_kb,
+    };
+    Ok(Outcome {
+        exit,
+        usage,
+        side_channel: watch.side_channel,
+    })
 }
 
 /// What the supervising side tracks while the jail runs.
@@ -294,7 +379,13 @@ struct Watch {
 
 impl Watch {
     /// Pumps output and signals until init is gone and its pipes are drained.
-    fn until_exit(&mut self, pidfd: &OwnedFd, signals: &OwnedFd, streams: &[Option<OwnedFd>; 4], sink: &mut dyn Sink) -> Result<(sys::WaitStatus, sys::Rusage)> {
+    fn until_exit(
+        &mut self,
+        pidfd: &OwnedFd,
+        signals: &OwnedFd,
+        streams: &[Option<OwnedFd>; 4],
+        sink: &mut dyn Sink,
+    ) -> Result<(sys::WaitStatus, sys::Rusage)> {
         const PIDFD: usize = 4;
         const SIGNALS: usize = 5;
         const SINK: usize = 6;
@@ -326,10 +417,20 @@ impl Watch {
             if ended.is_some() && (!open_streams || drain_until.is_some_and(|until| now >= until)) {
                 break;
             }
-            let wake = [self.deadline.filter(|_| self.forced.is_none()), self.kill_at, drain_until].into_iter().flatten().min();
-            let timeout_ms = wake.map_or(-1, |at| at.saturating_duration_since(now).as_millis().min(60_000) as i32 + 1);
+            let wake = [
+                self.deadline.filter(|_| self.forced.is_none()),
+                self.kill_at,
+                drain_until,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let timeout_ms = wake.map_or(-1, |at| {
+                at.saturating_duration_since(now).as_millis().min(60_000) as i32 + 1
+            });
             // Once the jail is gone, nothing the sink hears can change how the command ended.
-            fds[SINK] = sys::PollFd::readable(sink.listens_on().filter(|_| ended.is_none()).unwrap_or(-1));
+            fds[SINK] =
+                sys::PollFd::readable(sink.listens_on().filter(|_| ended.is_none()).unwrap_or(-1));
             sys::poll_fds(&mut fds, timeout_ms)?;
 
             // Signals are looked at before init's report. A signal that was sent before the
@@ -372,7 +473,10 @@ impl Watch {
             if fds[SINK].is_ready() {
                 sink.listen();
             }
-            if let Some(signal) = sink.called_off().filter(|_| self.forced.is_none() && ended.is_none()) {
+            if let Some(signal) = sink
+                .called_off()
+                .filter(|_| self.forced.is_none() && ended.is_none())
+            {
                 self.stop(Exit::Interrupted(signal), Instant::now());
             }
             if fds[PIDFD].is_ready() && ended.is_none() {
@@ -396,11 +500,17 @@ impl Watch {
             1 => sink.stderr(bytes),
             2 => {
                 let room = SIDE_CHANNEL_LIMIT.saturating_sub(self.side_channel.len());
-                self.side_channel.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                self.side_channel
+                    .extend_from_slice(&bytes[..bytes.len().min(room)]);
             }
             _ => {
                 self.report.extend_from_slice(bytes);
-                if !self.started && self.report.split(|byte| *byte == b'\n').any(|line| line == b"R") {
+                if !self.started
+                    && self
+                        .report
+                        .split(|byte| *byte == b'\n')
+                        .any(|line| line == b"R")
+                {
                     self.started = true;
                     self.deadline = self.limit.map(|limit| Instant::now() + limit);
                 }
@@ -412,9 +522,14 @@ impl Watch {
 /// After `clone3`, the child keeps running this program's code on a copy of its memory. With a
 /// second thread, that copy could hold a lock that no thread in the child will ever release.
 fn require_single_thread() -> Result<()> {
-    let threads = std::fs::read_dir("/proc/self/task").map(|tasks| tasks.count()).unwrap_or(1);
+    let threads = std::fs::read_dir("/proc/self/task")
+        .map(|tasks| tasks.count())
+        .unwrap_or(1);
     if threads != 1 {
-        return Err(Error::new(Kind::Jail, format!("pirca must have one thread to build a jail, and it has {threads}")));
+        return Err(Error::new(
+            Kind::Jail,
+            format!("pirca must have one thread to build a jail, and it has {threads}"),
+        ));
     }
     Ok(())
 }
@@ -438,14 +553,27 @@ pub fn namespace_failure(doing: &str, error: std::io::Error) -> Error {
 fn setup_failure(line: &str) -> Error {
     let mut parts = line.splitn(3, '\t');
     let stage = parts.next().unwrap_or("?");
-    let errno: i32 = parts.next().and_then(|errno| errno.parse().ok()).unwrap_or(0);
+    let errno: i32 = parts
+        .next()
+        .and_then(|errno| errno.parse().ok())
+        .unwrap_or(0);
     let detail = parts.next().unwrap_or("");
-    let cause = if errno == 0 { String::new() } else { format!(": {}", std::io::Error::from_raw_os_error(errno)) };
+    let cause = if errno == 0 {
+        String::new()
+    } else {
+        format!(": {}", std::io::Error::from_raw_os_error(errno))
+    };
     if stage == "exec" {
         return if errno == sys::ENOENT {
-            Error::new(Kind::CommandNotFound, format!("command not found: {detail}"))
+            Error::new(
+                Kind::CommandNotFound,
+                format!("command not found: {detail}"),
+            )
         } else {
-            Error::new(Kind::CommandNotRunnable, format!("cannot run {detail}{cause}"))
+            Error::new(
+                Kind::CommandNotRunnable,
+                format!("cannot run {detail}{cause}"),
+            )
         };
     }
     let hint = if errno == sys::ENOSYS {
@@ -455,5 +583,10 @@ fn setup_failure(line: &str) -> Error {
     } else {
         ""
     };
-    Error::new(Kind::Jail, format!("could not build the jail ({stage}): {detail}{cause}{hint}\nThe command did not run."))
+    Error::new(
+        Kind::Jail,
+        format!(
+            "could not build the jail ({stage}): {detail}{cause}{hint}\nThe command did not run."
+        ),
+    )
 }

@@ -199,7 +199,9 @@ const TOOLS: &[Tool] = &[
 
 /// The tools this server offers. The ones that end the workspace are the operator's to allow.
 pub fn offered(may_end: bool) -> impl Iterator<Item = &'static Tool> {
-    TOOLS.iter().filter(move |tool| may_end || tool.effect != Effect::Ends)
+    TOOLS
+        .iter()
+        .filter(move |tool| may_end || tool.effect != Effect::Ends)
 }
 
 /// What a tool answers with.
@@ -214,8 +216,18 @@ impl Tool {
     /// workspace's policy lets a command reach outside of the workspace.
     pub fn describe(&self, host_network: bool, shares: bool) -> Json {
         let properties = self.args.iter().map(|arg| (arg.name, arg.schema()));
-        let required: Vec<Json> = self.args.iter().filter(|arg| arg.required).map(|arg| arg.name.into()).collect();
-        let schema = Json::object([("type", "object".into()), ("properties", Json::object(properties)), ("required", required.into()), ("additionalProperties", false.into())]);
+        let required: Vec<Json> = self
+            .args
+            .iter()
+            .filter(|arg| arg.required)
+            .map(|arg| arg.name.into())
+            .collect();
+        let schema = Json::object([
+            ("type", "object".into()),
+            ("properties", Json::object(properties)),
+            ("required", required.into()),
+            ("additionalProperties", false.into()),
+        ]);
         // A hint that is left out counts as the worst case, so each one is spelled out.
         let reaches_out = self.effect == Effect::Runs && host_network;
         let destroys = match self.effect {
@@ -230,18 +242,31 @@ impl Tool {
             ("idempotentHint", (self.effect == Effect::Reads).into()),
             ("openWorldHint", reaches_out.into()),
         ]);
-        Json::object([("name", self.name.into()), ("title", self.title.into()), ("description", self.about.into()), ("inputSchema", schema), ("annotations", hints)])
+        Json::object([
+            ("name", self.name.into()),
+            ("title", self.title.into()),
+            ("description", self.about.into()),
+            ("inputSchema", schema),
+            ("annotations", hints),
+        ])
     }
 
     /// Checks the arguments of a call and runs it. An `Err` is a call the tool could not
     /// make sense of. A reply that failed is a call it understood and could not carry out.
-    pub fn call(&'static self, server: &mut Server, given: &Json) -> std::result::Result<Reply, String> {
+    pub fn call(
+        &'static self,
+        server: &mut Server,
+        given: &Json,
+    ) -> std::result::Result<Reply, String> {
         let args = Args::check(self, given)?;
         let reply = match self.does {
             Does::Verb => verb(server, &args),
             Does::Own(own) => own(server, &args),
         };
-        Ok(reply.unwrap_or_else(|error| Reply { text: format!("{}\n", describe_error(&error)), failed: true }))
+        Ok(reply.unwrap_or_else(|error| Reply {
+            text: format!("{}\n", describe_error(&error)),
+            failed: true,
+        }))
     }
 }
 
@@ -260,8 +285,21 @@ impl Arg {
             Takes::Count => vec![("type", "integer".into()), ("minimum", 0u64.into())],
             Takes::Seconds => vec![("type", "number".into()), ("exclusiveMinimum", 0u64.into())],
             Takes::Switch => vec![("type", "boolean".into())],
-            Takes::Texts => vec![("type", "array".into()), ("items", Json::object([("type", Json::from("string"))]))],
-            Takes::OneOf(choices) => vec![("type", "string".into()), ("enum", choices.iter().map(|choice| Json::from(*choice)).collect::<Vec<_>>().into())],
+            Takes::Texts => vec![
+                ("type", "array".into()),
+                ("items", Json::object([("type", Json::from("string"))])),
+            ],
+            Takes::OneOf(choices) => vec![
+                ("type", "string".into()),
+                (
+                    "enum",
+                    choices
+                        .iter()
+                        .map(|choice| Json::from(*choice))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            ],
         };
         fields.push(("description", self.about.into()));
         Json::object(fields)
@@ -273,9 +311,13 @@ impl Arg {
             Takes::Text => value.as_str().is_some(),
             Takes::Count => value.as_u64().is_some(),
             // A year is far more than any command gets, and still a duration that can be kept.
-            Takes::Seconds => value.as_f64().is_some_and(|seconds| seconds > 0.0 && seconds <= 31_536_000.0),
+            Takes::Seconds => value
+                .as_f64()
+                .is_some_and(|seconds| seconds > 0.0 && seconds <= 31_536_000.0),
             Takes::Switch => value.as_bool().is_some(),
-            Takes::Texts => value.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
+            Takes::Texts => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
             Takes::OneOf(choices) => value.as_str().is_some_and(|text| choices.contains(&text)),
         };
         if fits {
@@ -284,12 +326,17 @@ impl Arg {
         let wanted = match self.takes {
             Takes::Text => "a string".to_string(),
             Takes::Count => "a whole number, zero or more".to_string(),
-            Takes::Seconds => "a number of seconds, more than zero and no more than a year".to_string(),
+            Takes::Seconds => {
+                "a number of seconds, more than zero and no more than a year".to_string()
+            }
             Takes::Switch => "true or false".to_string(),
             Takes::Texts => "a list of strings".to_string(),
             Takes::OneOf(choices) => format!("one of {}", choices.join(", ")),
         };
-        Err(format!("`{}` must be {wanted}, and it is {value}", self.name))
+        Err(format!(
+            "`{}` must be {wanted}, and it is {value}",
+            self.name
+        ))
     }
 }
 
@@ -304,12 +351,21 @@ impl<'a> Args<'a> {
         let given: &[(String, Json)] = match given {
             Json::Object(fields) => fields,
             Json::Null => &[],
-            other => return Err(format!("the arguments of `{}` must be an object, and they are {other}", tool.name)),
+            other => {
+                return Err(format!(
+                    "the arguments of `{}` must be an object, and they are {other}",
+                    tool.name
+                ))
+            }
         };
         for (name, value) in given {
             let Some(arg) = tool.args.iter().find(|arg| arg.name == name) else {
                 let known: Vec<&str> = tool.args.iter().map(|arg| arg.name).collect();
-                let takes = if known.is_empty() { "It takes none.".to_string() } else { format!("It takes {}.", known.join(", ")) };
+                let takes = if known.is_empty() {
+                    "It takes none.".to_string()
+                } else {
+                    format!("It takes {}.", known.join(", "))
+                };
                 return Err(format!("`{}` has no argument `{name}`. {takes}", tool.name));
             };
             // A model that has nothing to say about an optional argument may send null.
@@ -318,14 +374,25 @@ impl<'a> Args<'a> {
             }
         }
         let args = Args { tool, given };
-        match tool.args.iter().find(|arg| arg.required && args.get(arg.name).is_none()) {
-            Some(missing) => Err(format!("`{}` needs the argument `{}`: {}", tool.name, missing.name, missing.about)),
+        match tool
+            .args
+            .iter()
+            .find(|arg| arg.required && args.get(arg.name).is_none())
+        {
+            Some(missing) => Err(format!(
+                "`{}` needs the argument `{}`: {}",
+                tool.name, missing.name, missing.about
+            )),
             None => Ok(args),
         }
     }
 
     fn get(&self, name: &str) -> Option<&'a Json> {
-        self.given.iter().rev().find(|(given, value)| given == name && !value.is_null()).map(|(_, value)| value)
+        self.given
+            .iter()
+            .rev()
+            .find(|(given, value)| given == name && !value.is_null())
+            .map(|(_, value)| value)
     }
 
     fn text(&self, name: &str) -> Option<&'a str> {
@@ -333,7 +400,9 @@ impl<'a> Args<'a> {
     }
 
     fn count(&self, name: &str) -> Option<usize> {
-        self.get(name).and_then(Json::as_u64).map(|count| count as usize)
+        self.get(name)
+            .and_then(Json::as_u64)
+            .map(|count| count as usize)
     }
 
     fn switch(&self, name: &str) -> bool {
@@ -371,21 +440,37 @@ fn verb(server: &mut Server, args: &Args) -> Result<Reply> {
     let workspace = server.open_workspace()?;
     let tree = workspace.load()?;
     let dir = PathBuf::from(tree.shell(tree.head(&server.options.head)?).cwd);
-    let within = Within { workspace: &workspace, dir: &dir, head: &server.options.head };
+    let within = Within {
+        workspace: &workspace,
+        dir: &dir,
+        head: &server.options.head,
+    };
     let mut text = String::new();
     match cli::call_within(&within, &args.words(), &mut text) {
-        Ok(status) => Ok(Reply { text, failed: status != 0 }),
+        Ok(status) => Ok(Reply {
+            text,
+            failed: status != 0,
+        }),
         // What the verb said before it failed is part of the answer.
-        Err(error) => Ok(Reply { text: format!("{text}{}\n", describe_error(&error)), failed: true }),
+        Err(error) => Ok(Reply {
+            text: format!("{text}{}\n", describe_error(&error)),
+            failed: true,
+        }),
     }
 }
 
 fn exec(server: &mut Server, args: &Args) -> Result<Reply> {
     let line = args.text("command").unwrap_or_default();
     if line.trim().is_empty() {
-        return Err(Error::new(Kind::Usage, "`command` is empty, so there is nothing to run"));
+        return Err(Error::new(
+            Kind::Usage,
+            "`command` is empty, so there is nothing to run",
+        ));
     }
-    let limit = args.get("timeout_seconds").and_then(Json::as_f64).map_or(server.options.timeout, Duration::from_secs_f64);
+    let limit = args
+        .get("timeout_seconds")
+        .and_then(Json::as_f64)
+        .map_or(server.options.timeout, Duration::from_secs_f64);
     let (workspace, opened) = server.workspace_to_run_in()?;
     let request = StepRequest {
         head: server.options.head.clone(),
@@ -401,7 +486,10 @@ fn exec(server: &mut Server, args: &Args) -> Result<Reply> {
     let report = step::step(&workspace, request).inspect_err(|_| {
         // An empty workspace that nobody asked for is not left behind.
         if opened && ops::drop_unused(&workspace) {
-            eprintln!("pirca: nothing ran, so the workspace on {} was closed again.", workspace.root.display());
+            eprintln!(
+                "pirca: nothing ran, so the workspace on {} was closed again.",
+                workspace.root.display()
+            );
         }
     })?;
     if let Exit::Interrupted(signal) = report.exit {
@@ -415,7 +503,9 @@ fn exec(server: &mut Server, args: &Args) -> Result<Reply> {
     let mut text = String::new();
     if let Some(captured) = &report.output {
         for stream in [&captured.stdout, &captured.stderr] {
-            let bounded = stream.bounded(MAX_OUTPUT, report.number, Reader::Agent).context(|| format!("reading {}", stream.path.display()))?;
+            let bounded = stream
+                .bounded(MAX_OUTPUT, report.number, Reader::Agent)
+                .context(|| format!("reading {}", stream.path.display()))?;
             if bounded.text.is_empty() {
                 continue;
             }
@@ -439,34 +529,63 @@ fn exec(server: &mut Server, args: &Args) -> Result<Reply> {
         note.push('.');
     }
     if report.exit == Exit::TimedOut {
-        note.push_str(&format!(" The limit was {}, and `timeout_seconds` sets another.", show::duration(limit.as_millis() as u64)));
+        note.push_str(&format!(
+            " The limit was {}, and `timeout_seconds` sets another.",
+            show::duration(limit.as_millis() as u64)
+        ));
     }
     if report.cwd != report.started_in {
         note.push_str(&format!(" The shell is now in {}.", report.cwd));
     }
     text.push_str(&format!("[pirca: {note}]\n"));
-    Ok(Reply { text, failed: !report.exit.succeeded() })
+    Ok(Reply {
+        text,
+        failed: !report.exit.succeeded(),
+    })
 }
 
 fn race(server: &mut Server, args: &Args) -> Result<Reply> {
-    let commands: Vec<String> = args.get("commands").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Json::as_str).map(str::to_string).collect();
+    let commands: Vec<String> = args
+        .get("commands")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Json::as_str)
+        .map(str::to_string)
+        .collect();
     let lanes = commands.len();
     let lines = RaceLines::new(commands, args.text("judge").map(str::to_string))?;
-    let limit = args.get("timeout_seconds").and_then(Json::as_f64).map_or(server.options.timeout, Duration::from_secs_f64);
+    let limit = args
+        .get("timeout_seconds")
+        .and_then(Json::as_f64)
+        .map_or(server.options.timeout, Duration::from_secs_f64);
     let (workspace, opened) = server.workspace_to_run_in()?;
     let head = server.options.head.clone();
-    let request = RaceRequest { head: head.clone(), lines, timeout: Some(limit), caller_dir: Some(server.options.dir.clone()), slots: server.store.dir().join("slots"), limits: server.options.limits };
+    let request = RaceRequest {
+        head: head.clone(),
+        lines,
+        timeout: Some(limit),
+        caller_dir: Some(server.options.dir.clone()),
+        slots: server.store.dir().join("slots"),
+        limits: server.options.limits,
+    };
 
     let mut text = String::new();
     let mut tell = |progress: Progress| {
         if !matches!(progress, Progress::Started { .. }) {
-            text.push_str(&format!("{}\n", cli::progress_line(&progress, &head, lanes)));
+            text.push_str(&format!(
+                "{}\n",
+                cli::progress_line(&progress, &head, lanes)
+            ));
         }
     };
     let raced = race::race(&workspace, &request, Some(&mut server.wire), &mut tell);
     // A race in which no line ran has left nothing in a workspace that it opened itself.
     if opened && ops::drop_unused(&workspace) {
-        eprintln!("pirca: nothing ran, so the workspace on {} was closed again.", workspace.root.display());
+        eprintln!(
+            "pirca: nothing ran, so the workspace on {} was closed again.",
+            workspace.root.display()
+        );
     }
     let report = raced?;
     if let Some(signal) = report.interrupted {
@@ -490,7 +609,10 @@ fn race(server: &mut Server, args: &Args) -> Result<Reply> {
         (None, None) => format!("no lane passed, so the workspace stays at step {}. `output` reads what a line or the judge printed, by its step. `goto` takes a lane's step all the same.", report.from),
     };
     text.push_str(&format!("[pirca: {note}]\n"));
-    Ok(Reply { text, failed: report.winner.is_none() })
+    Ok(Reply {
+        text,
+        failed: report.winner.is_none(),
+    })
 }
 
 /// How many of the paths that a step changed the answer to `exec` names.
@@ -502,7 +624,17 @@ const PATHS_NAMED: usize = 6;
 fn changed(workspace: &Workspace, step: usize) -> Result<String> {
     let tree = workspace.load()?;
     let changes = diff::changes(workspace, &tree, Span::Step(step), &[])?;
-    let named: Vec<String> = changes.iter().take(PATHS_NAMED).map(|change| format!("{} {}", change.letter(), diff::quoted("", Path::new(&change.path)))).collect();
+    let named: Vec<String> = changes
+        .iter()
+        .take(PATHS_NAMED)
+        .map(|change| {
+            format!(
+                "{} {}",
+                change.letter(),
+                diff::quoted("", Path::new(&change.path))
+            )
+        })
+        .collect();
     let more = match changes.len().saturating_sub(PATHS_NAMED) {
         0 => String::new(),
         more => format!(" and {more} more"),
@@ -514,35 +646,87 @@ fn output(server: &mut Server, args: &Args) -> Result<Reply> {
     let workspace = server.open_workspace()?;
     let tree = workspace.load()?;
     let number = args.count("step").unwrap_or_default();
-    let step = tree.nodes.get(number).and_then(|node| node.step.as_ref()).ok_or_else(|| Error::new(Kind::Usage, format!("there is no step {number}. Steps go from 1 to {}.", tree.nodes.len() - 1)))?;
-    let recorded = step.output.as_ref().ok_or_else(|| Error::new(Kind::Usage, format!("step {number} ran attached to a terminal, so its output was not recorded.")))?;
+    let step = tree
+        .nodes
+        .get(number)
+        .and_then(|node| node.step.as_ref())
+        .ok_or_else(|| {
+            Error::new(
+                Kind::Usage,
+                format!(
+                    "there is no step {number}. Steps go from 1 to {}.",
+                    tree.nodes.len() - 1
+                ),
+            )
+        })?;
+    let recorded = step.output.as_ref().ok_or_else(|| {
+        Error::new(
+            Kind::Usage,
+            format!("step {number} ran attached to a terminal, so its output was not recorded."),
+        )
+    })?;
     let (channel, total) = match args.text("stream") {
         Some("stderr") => (Channel::Stderr, recorded.stderr_bytes),
         _ => (Channel::Stdout, recorded.stdout_bytes),
     };
-    let stream = capture::recorded(&workspace.out_dir(), &recorded.id, channel, total).context(|| format!("reading the {} of step {number}", channel.name()))?;
-    let lines = Lines { first: args.count("start_line").unwrap_or(1).max(1), count: args.count("line_count"), containing: args.text("contains") };
-    let excerpt = stream.excerpt(&lines, MAX_OUTPUT).context(|| format!("reading {}", stream.path.display()))?;
+    let stream = capture::recorded(&workspace.out_dir(), &recorded.id, channel, total)
+        .context(|| format!("reading the {} of step {number}", channel.name()))?;
+    let lines = Lines {
+        first: args.count("start_line").unwrap_or(1).max(1),
+        count: args.count("line_count"),
+        containing: args.text("contains"),
+    };
+    let excerpt = stream
+        .excerpt(&lines, MAX_OUTPUT)
+        .context(|| format!("reading {}", stream.path.display()))?;
 
     let of = format!("the {} of step {number}", channel.name());
     let in_all = show::count(excerpt.lines as u64, "line", "lines");
     let mut note = match (excerpt.shown, lines.containing) {
-        (None, None) if excerpt.lines == 0 => format!("step {number} wrote nothing to {}.", channel.name()),
-        (None, None) => format!("{of} has {in_all}, and line {} is past the last.", lines.first),
-        (None, Some(wanted)) => format!("none of the lines of {of} from line {} on contains {wanted:?}. It has {in_all}.", lines.first),
-        (Some(shown), None) => format!("lines {} to {} of {of}, which has {in_all}.", shown.first, shown.last),
-        (Some(shown), Some(wanted)) => format!("{} of the {} of {of} that contain {wanted:?}, from line {} on. It has {in_all}.", shown.count, show::count(excerpt.fitting as u64, "line", "lines"), lines.first),
+        (None, None) if excerpt.lines == 0 => {
+            format!("step {number} wrote nothing to {}.", channel.name())
+        }
+        (None, None) => format!(
+            "{of} has {in_all}, and line {} is past the last.",
+            lines.first
+        ),
+        (None, Some(wanted)) => format!(
+            "none of the lines of {of} from line {} on contains {wanted:?}. It has {in_all}.",
+            lines.first
+        ),
+        (Some(shown), None) => format!(
+            "lines {} to {} of {of}, which has {in_all}.",
+            shown.first, shown.last
+        ),
+        (Some(shown), Some(wanted)) => format!(
+            "{} of the {} of {of} that contain {wanted:?}, from line {} on. It has {in_all}.",
+            shown.count,
+            show::count(excerpt.fitting as u64, "line", "lines"),
+            lines.first
+        ),
     };
     if let Some(shown) = excerpt.shown.filter(|shown| excerpt.fitting > shown.count) {
-        note.push_str(&format!(" `start_line` {} goes on from here.", shown.last + 1));
+        note.push_str(&format!(
+            " `start_line` {} goes on from here.",
+            shown.last + 1
+        ));
     }
     if let Some(cut) = excerpt.cut {
-        note.push_str(&format!(" Line {cut} is longer than one answer can be, and its end is left out."));
+        note.push_str(&format!(
+            " Line {cut} is longer than one answer can be, and its end is left out."
+        ));
     }
     if stream.total > stream.stored {
-        note.push_str(&format!(" The command wrote {}, and only the first {} were stored.", show::bytes(stream.total), show::bytes(stream.stored)));
+        note.push_str(&format!(
+            " The command wrote {}, and only the first {} were stored.",
+            show::bytes(stream.total),
+            show::bytes(stream.stored)
+        ));
     }
-    Ok(Reply { text: format!("{}[pirca: {note}]\n", excerpt.text), failed: false })
+    Ok(Reply {
+        text: format!("{}[pirca: {note}]\n", excerpt.text),
+        failed: false,
+    })
 }
 
 #[cfg(test)]
@@ -563,15 +747,34 @@ mod tests {
     fn every_tool_that_is_a_verb_names_options_the_verb_has() {
         for tool in TOOLS {
             let is_verb = matches!(tool.does, Does::Verb);
-            assert!(!is_verb || cli::verbs_within().any(|(name, ..)| name == tool.name), "there is no verb {} that can be called from within", tool.name);
+            assert!(
+                !is_verb || cli::verbs_within().any(|(name, ..)| name == tool.name),
+                "there is no verb {} that can be called from within",
+                tool.name
+            );
             for arg in tool.args {
                 match arg.place {
                     Place::Flag(flag) => {
-                        let takes_value = cli::option_of(tool.name, flag).unwrap_or_else(|| panic!("`pirca {}` has no option {flag}", tool.name));
-                        assert_eq!(takes_value, arg.takes != Takes::Switch, "{} {flag}", tool.name);
+                        let takes_value = cli::option_of(tool.name, flag).unwrap_or_else(|| {
+                            panic!("`pirca {}` has no option {flag}", tool.name)
+                        });
+                        assert_eq!(
+                            takes_value,
+                            arg.takes != Takes::Switch,
+                            "{} {flag}",
+                            tool.name
+                        );
                     }
-                    Place::Word => assert!(is_verb, "{} is not a verb, so `{}` is no argument of one", tool.name, arg.name),
-                    Place::Own => assert!(!is_verb, "the verb {} would never see `{}`", tool.name, arg.name),
+                    Place::Word => assert!(
+                        is_verb,
+                        "{} is not a verb, so `{}` is no argument of one",
+                        tool.name, arg.name
+                    ),
+                    Place::Own => assert!(
+                        !is_verb,
+                        "the verb {} would never see `{}`",
+                        tool.name, arg.name
+                    ),
                 }
             }
         }
@@ -584,32 +787,83 @@ mod tests {
         assert_eq!(words("goto", r#"{"step":0}"#).unwrap(), ["goto", "0"]);
         assert_eq!(words("log", r#"{"all":true}"#).unwrap(), ["log", "--all"]);
         assert_eq!(words("log", r#"{"all":false}"#).unwrap(), ["log"]);
-        assert_eq!(words("diff", r#"{"paths":["src","-odd name"],"summary":true,"step":2}"#).unwrap(), ["diff", "--step=2", "--summary", "src", "./-odd name"]);
+        assert_eq!(
+            words(
+                "diff",
+                r#"{"paths":["src","-odd name"],"summary":true,"step":2}"#
+            )
+            .unwrap(),
+            ["diff", "--step=2", "--summary", "src", "./-odd name"]
+        );
         // Arguments that were left out, as nothing or as null, are the same thing.
-        assert_eq!(words("diff", r#"{"step":null,"paths":null}"#).unwrap(), ["diff"]);
-        assert_eq!(Args::check(tool("status"), &Json::Null).map(|args| args.words()).unwrap(), ["status"]);
+        assert_eq!(
+            words("diff", r#"{"step":null,"paths":null}"#).unwrap(),
+            ["diff"]
+        );
+        assert_eq!(
+            Args::check(tool("status"), &Json::Null)
+                .map(|args| args.words())
+                .unwrap(),
+            ["status"]
+        );
     }
 
     #[test]
     fn a_call_with_the_wrong_arguments_is_told_what_is_wrong() {
         let said = |name, arguments| words(name, arguments).unwrap_err();
-        assert_eq!(said("goto", "{}"), "`goto` needs the argument `step`: The number of the step.");
-        assert_eq!(said("goto", r#"{"step":null}"#), "`goto` needs the argument `step`: The number of the step.");
-        assert_eq!(said("goto", r#"{"step":"2"}"#), "`step` must be a whole number, zero or more, and it is \"2\"");
-        assert_eq!(said("undo", r#"{"steps":-1}"#), "`steps` must be a whole number, zero or more, and it is -1");
-        assert_eq!(said("undo", r#"{"count":2}"#), "`undo` has no argument `count`. It takes steps.");
-        assert_eq!(said("status", r#"{"verbose":true}"#), "`status` has no argument `verbose`. It takes none.");
-        assert_eq!(said("output", r#"{"step":1,"stream":"both"}"#), "`stream` must be one of stdout, stderr, and it is \"both\"");
+        assert_eq!(
+            said("goto", "{}"),
+            "`goto` needs the argument `step`: The number of the step."
+        );
+        assert_eq!(
+            said("goto", r#"{"step":null}"#),
+            "`goto` needs the argument `step`: The number of the step."
+        );
+        assert_eq!(
+            said("goto", r#"{"step":"2"}"#),
+            "`step` must be a whole number, zero or more, and it is \"2\""
+        );
+        assert_eq!(
+            said("undo", r#"{"steps":-1}"#),
+            "`steps` must be a whole number, zero or more, and it is -1"
+        );
+        assert_eq!(
+            said("undo", r#"{"count":2}"#),
+            "`undo` has no argument `count`. It takes steps."
+        );
+        assert_eq!(
+            said("status", r#"{"verbose":true}"#),
+            "`status` has no argument `verbose`. It takes none."
+        );
+        assert_eq!(
+            said("output", r#"{"step":1,"stream":"both"}"#),
+            "`stream` must be one of stdout, stderr, and it is \"both\""
+        );
         assert_eq!(said("exec", r#"{"command":"true","timeout_seconds":0}"#), "`timeout_seconds` must be a number of seconds, more than zero and no more than a year, and it is 0");
-        assert_eq!(said("diff", r#"{"paths":"src"}"#), "`paths` must be a list of strings, and it is \"src\"");
-        assert_eq!(said("diff", "[]"), "the arguments of `diff` must be an object, and they are []");
+        assert_eq!(
+            said("diff", r#"{"paths":"src"}"#),
+            "`paths` must be a list of strings, and it is \"src\""
+        );
+        assert_eq!(
+            said("diff", "[]"),
+            "the arguments of `diff` must be an object, and they are []"
+        );
     }
 
     #[test]
     fn the_tools_that_end_the_workspace_are_offered_only_when_allowed() {
         let names = |may_end| offered(may_end).map(|tool| tool.name).collect::<Vec<_>>();
-        assert_eq!(names(false), ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output"]);
-        assert_eq!(names(true), ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output", "commit", "discard"]);
+        assert_eq!(
+            names(false),
+            ["exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output"]
+        );
+        assert_eq!(
+            names(true),
+            [
+                "exec", "race", "undo", "redo", "goto", "status", "diff", "log", "output",
+                "commit", "discard"
+            ]
+        );
     }
 
     #[test]
@@ -619,14 +873,30 @@ mod tests {
             described.get("inputSchema").unwrap().to_string(),
             r#"{"type":"object","properties":{"step":{"type":"integer","minimum":0,"description":"The number of the step."}},"required":["step"],"additionalProperties":false}"#
         );
-        let hint = |name: &str, host_network, shares, hint: &str| tool(name).describe(host_network, shares).get("annotations").and_then(|hints| hints.get(hint)).and_then(Json::as_bool).unwrap();
+        let hint = |name: &str, host_network, shares, hint: &str| {
+            tool(name)
+                .describe(host_network, shares)
+                .get("annotations")
+                .and_then(|hints| hints.get(hint))
+                .and_then(Json::as_bool)
+                .unwrap()
+        };
         assert!(hint("status", true, true, "readOnlyHint"));
         assert!(!hint("goto", true, true, "destructiveHint"));
         assert!(hint("commit", false, false, "destructiveHint"));
         // A command changes the workspace only, where every change can be taken back, unless
         // the operator let commands reach further.
-        assert!(!hint("exec", false, false, "destructiveHint") && !hint("exec", false, false, "openWorldHint"));
-        assert!(hint("exec", false, true, "destructiveHint") && !hint("exec", false, true, "openWorldHint"));
-        assert!(hint("exec", true, false, "destructiveHint") && hint("exec", true, false, "openWorldHint"));
+        assert!(
+            !hint("exec", false, false, "destructiveHint")
+                && !hint("exec", false, false, "openWorldHint")
+        );
+        assert!(
+            hint("exec", false, true, "destructiveHint")
+                && !hint("exec", false, true, "openWorldHint")
+        );
+        assert!(
+            hint("exec", true, false, "destructiveHint")
+                && hint("exec", true, false, "openWorldHint")
+        );
     }
 }

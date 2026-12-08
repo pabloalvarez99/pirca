@@ -25,24 +25,40 @@ impl History {
     /// A history that is not kept anywhere.
     #[cfg(test)]
     pub fn in_memory() -> History {
-        History { entries: Vec::new(), file: None, at: 0, draft: String::new() }
+        History {
+            entries: Vec::new(),
+            file: None,
+            at: 0,
+            draft: String::new(),
+        }
     }
 
     /// Reads the history kept in `file`. A file that is missing or damaged gives what can be
     /// read of it: losing history must never stop a shell from starting.
     pub fn load(file: PathBuf) -> History {
         let text = fs::read_to_string(&file).unwrap_or_default();
-        let mut entries: Vec<String> = text.lines().filter_map(|line| Json::parse(line).ok()?.as_str().map(str::to_string)).collect();
+        let mut entries: Vec<String> = text
+            .lines()
+            .filter_map(|line| Json::parse(line).ok()?.as_str().map(str::to_string))
+            .collect();
         if entries.len() > 2 * KEEP {
             entries.drain(..entries.len() - KEEP);
-            let kept: String = entries.iter().map(|entry| format!("{}\n", Json::from(entry.as_str()))).collect();
+            let kept: String = entries
+                .iter()
+                .map(|entry| format!("{}\n", Json::from(entry.as_str())))
+                .collect();
             let temp = file.with_extension("tmp");
             if fs::write(&temp, kept).is_ok() {
                 let _ = fs::rename(&temp, &file);
             }
         }
         let at = entries.len();
-        History { entries, file: Some(file), at, draft: String::new() }
+        History {
+            entries,
+            file: Some(file),
+            at,
+            draft: String::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -53,7 +69,10 @@ impl History {
     /// of the last line are left out, as in other shells.
     pub fn add(&mut self, line: &str) {
         self.rewind();
-        if line.trim().is_empty() || line.starts_with(' ') || self.entries.last().is_some_and(|last| last == line) {
+        if line.trim().is_empty()
+            || line.starts_with(' ')
+            || self.entries.last().is_some_and(|last| last == line)
+        {
             return;
         }
         self.entries.push(line.to_string());
@@ -61,7 +80,12 @@ impl History {
         if let Some(file) = &self.file {
             // One write of one line, so that two shells appending at once do not mix entries.
             // The file is private: command lines can hold secrets.
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).mode(0o600).open(file) {
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(file)
+            {
                 let _ = file.write_all(format!("{}\n", Json::from(line)).as_bytes());
             }
         }
@@ -92,12 +116,21 @@ impl History {
             return None;
         }
         self.at += 1;
-        Some(self.entries.get(self.at).map_or(self.draft.as_str(), String::as_str))
+        Some(
+            self.entries
+                .get(self.at)
+                .map_or(self.draft.as_str(), String::as_str),
+        )
     }
 
     /// The newest entry older than index `before` that contains `query`.
     pub fn find(&self, query: &str, before: usize) -> Option<(usize, &str)> {
-        self.entries[..before.min(self.entries.len())].iter().enumerate().rev().find(|(_, entry)| entry.contains(query)).map(|(index, entry)| (index, entry.as_str()))
+        self.entries[..before.min(self.entries.len())]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, entry)| entry.contains(query))
+            .map(|(index, entry)| (index, entry.as_str()))
     }
 }
 
@@ -137,7 +170,10 @@ mod tests {
         for line in ["cargo build", "git status", "cargo test", "ls"] {
             history.add(line);
         }
-        assert_eq!(history.find("cargo", history.len()), Some((2, "cargo test")));
+        assert_eq!(
+            history.find("cargo", history.len()),
+            Some((2, "cargo test"))
+        );
         assert_eq!(history.find("cargo", 2), Some((0, "cargo build")));
         assert_eq!(history.find("cargo", 0), None);
         assert_eq!(history.find("nothing", history.len()), None);
@@ -156,7 +192,14 @@ mod tests {
         fs::write(&file, damaged).unwrap();
 
         let mut again = History::load(file);
-        assert_eq!(again.entries, ["echo one", "for f in *; do\n  echo \"$f\"\ndone", "echo 'ñ ☃'"]);
+        assert_eq!(
+            again.entries,
+            [
+                "echo one",
+                "for f in *; do\n  echo \"$f\"\ndone",
+                "echo 'ñ ☃'"
+            ]
+        );
         assert_eq!(again.older(""), Some("echo 'ñ ☃'"));
     }
 
@@ -164,7 +207,9 @@ mod tests {
     fn a_file_that_grew_long_is_cut_back_to_its_newest_entries() {
         let dir = TempDir::new("history");
         let file = dir.path().join("history");
-        let lines: String = (0..2 * KEEP + 10).map(|number| format!("\"echo {number}\"\n")).collect();
+        let lines: String = (0..2 * KEEP + 10)
+            .map(|number| format!("\"echo {number}\"\n"))
+            .collect();
         fs::write(&file, lines).unwrap();
         let history = History::load(file.clone());
         assert_eq!(history.len(), KEEP);

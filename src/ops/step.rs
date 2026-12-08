@@ -106,16 +106,25 @@ impl StepReport {
     /// The report as one JSON object, the form `exec --json` prints and the MCP server
     /// returns. Each output stream is cut to about `max_output` bytes.
     pub fn to_json(&self, max_output: usize) -> Result<Json> {
-        let mut fields = vec![("step", Json::from(self.number as u64)), ("exit", exit_to_json(self.exit)), ("status", Json::from(self.exit.status() as i64))];
+        let mut fields = vec![
+            ("step", Json::from(self.number as u64)),
+            ("exit", exit_to_json(self.exit)),
+            ("status", Json::from(self.exit.status() as i64)),
+        ];
         let mut truncated = false;
         if let Some(captured) = &self.output {
             for (name, stream) in [("stdout", &captured.stdout), ("stderr", &captured.stderr)] {
-                let bounded = stream.bounded(max_output, self.number, Reader::CommandLine).context(|| format!("reading {}", stream.path.display()))?;
+                let bounded = stream
+                    .bounded(max_output, self.number, Reader::CommandLine)
+                    .context(|| format!("reading {}", stream.path.display()))?;
                 truncated |= bounded.truncated;
                 fields.push((name, bounded.text.into()));
             }
         }
-        let (wrote, deleted) = self.layer.as_ref().map_or((0, 0), |layer| (layer.written, layer.deleted));
+        let (wrote, deleted) = self
+            .layer
+            .as_ref()
+            .map_or((0, 0), |layer| (layer.written, layer.deleted));
         fields.extend([
             ("truncated", truncated.into()),
             ("wrote", wrote.into()),
@@ -198,7 +207,9 @@ pub fn shell_dir(tree: &Tree, at: usize, root: &Path, caller_dir: Option<&Path>)
 
 /// The precise wall clock, in microseconds since the epoch.
 pub(crate) fn precise_clock_us() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_micros() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_micros() as u64)
 }
 
 /// Waits until the clock the kernel stamps files with has passed `entered`, a reading of the
@@ -280,36 +291,80 @@ pub(super) struct Ran {
 /// was taken.
 ///
 /// If the jail cannot be built the command never runs, and the error says so.
-pub(super) fn run_on(workspace: &Workspace, tree: &Tree, at: usize, head: &str, entered: u64, run: Run) -> Result<Ran> {
-    let Run { program, cwd: start_dir, caller_dir, io, caller, timeout, env: passing } = run;
+pub(super) fn run_on(
+    workspace: &Workspace,
+    tree: &Tree,
+    at: usize,
+    head: &str,
+    entered: u64,
+    run: Run,
+) -> Result<Ran> {
+    let Run {
+        program,
+        cwd: start_dir,
+        caller_dir,
+        io,
+        caller,
+        timeout,
+        env: passing,
+    } = run;
     let words = match program {
         Program::Shell(line) => std::slice::from_ref(line),
         Program::Argv(argv) => argv.as_slice(),
     };
     if words.iter().any(|word| word.contains('\0')) {
-        return Err(Error::new(Kind::Usage, "the command holds a NUL character, and no program can be given one in its arguments"));
+        return Err(Error::new(
+            Kind::Usage,
+            "the command holds a NUL character, and no program can be given one in its arguments",
+        ));
     }
     super::require_layers(workspace, tree, at)?;
     let below = squash::below(workspace, tree, at)?;
     let shell = tree.shell(at);
-    let cwd = start_dir.unwrap_or_else(|| shell_dir(tree, at, &workspace.root, caller_dir.as_deref()));
-    let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
+    let cwd =
+        start_dir.unwrap_or_else(|| shell_dir(tree, at, &workspace.root, caller_dir.as_deref()));
+    let cwd_text = cwd
+        .to_str()
+        .ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?
+        .to_string();
 
-    let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(head)?);
+    let (layers, home, tmp) = (
+        workspace.layers_dir(),
+        workspace.home_dir(),
+        workspace.tmp_dir(head)?,
+    );
     let mut upper = PathBuf::new();
-    let dirs = Dirs { root: &workspace.root, layers: &layers, squash: below.squash.as_ref().map(|held| held.dir.as_path()), home: &home, tmp: &tmp };
-    let spec = policy::spec(&tree.opened.policy, &dirs, &below.layers, &mut |scratch| match scratch {
-        Scratch::Root => {
-            let dir = workspace.scratch(head, "root", false)?;
-            upper = dir.join("upper");
-            Ok(dir)
-        }
-        Scratch::Toolchain(index) => workspace.scratch(head, &format!("tool-{index}"), true),
-    })?;
+    let dirs = Dirs {
+        root: &workspace.root,
+        layers: &layers,
+        squash: below.squash.as_ref().map(|held| held.dir.as_path()),
+        home: &home,
+        tmp: &tmp,
+    };
+    let spec = policy::spec(
+        &tree.opened.policy,
+        &dirs,
+        &below.layers,
+        &mut |scratch| match scratch {
+            Scratch::Root => {
+                let dir = workspace.scratch(head, "root", false)?;
+                upper = dir.join("upper");
+                Ok(dir)
+            }
+            Scratch::Toolchain(index) => workspace.scratch(head, &format!("tool-{index}"), true),
+        },
+    )?;
 
     let (stdio, mut recorder) = match io {
         Io::Terminal => (Stdio::Inherit, None),
-        Io::Recorded { echo } => (Stdio::Capture, Some(Recorder::create(&workspace.out_dir(), &random_name(8)?, echo)?)),
+        Io::Recorded { echo } => (
+            Stdio::Capture,
+            Some(Recorder::create(
+                &workspace.out_dir(),
+                &random_name(8)?,
+                echo,
+            )?),
+        ),
         Io::Dropped => (Stdio::Capture, None),
     };
     let mut env = shell.env.clone();
@@ -323,14 +378,34 @@ pub(super) fn run_on(workspace: &Workspace, tree: &Tree, at: usize, head: &str, 
     // A shell line starts in the root and changes directory itself, so that a directory that
     // no longer exists is something the shell reports and not a jail that cannot be built.
     let (argv, start_in, is_shell) = match program {
-        Program::Shell(line) => (vec![shell_program().to_string(), "-c".into(), SHELL_WRAPPER.into(), "pirca".into(), line.clone(), cwd_text.clone()], workspace.root.clone(), true),
+        Program::Shell(line) => (
+            vec![
+                shell_program().to_string(),
+                "-c".into(),
+                SHELL_WRAPPER.into(),
+                "pirca".into(),
+                line.clone(),
+                cwd_text.clone(),
+            ],
+            workspace.root.clone(),
+            true,
+        ),
         Program::Argv(argv) => (argv.clone(), cwd.clone(), false),
     };
-    let exec = Exec { argv, env, cwd: start_in, stdio, side_channel: is_shell, timeout };
+    let exec = Exec {
+        argv,
+        env,
+        cwd: start_in,
+        stdio,
+        side_channel: is_shell,
+        timeout,
+    };
     let started_us = tick_after(entered);
     let signals = UntilRecorded::hold()?;
     let outcome = match (&mut recorder, caller) {
-        (Some(recorder), Some(caller)) => jail::run(&spec, &exec, &mut Attended { recorder, caller }),
+        (Some(recorder), Some(caller)) => {
+            jail::run(&spec, &exec, &mut Attended { recorder, caller })
+        }
         (Some(recorder), None) => jail::run(&spec, &exec, recorder),
         (None, _) => jail::run(&spec, &exec, &mut NoSink),
     };
@@ -347,8 +422,22 @@ pub(super) fn run_on(workspace: &Workspace, tree: &Tree, at: usize, head: &str, 
         }
     };
     let output = recorder.map(Recorder::finish);
-    let new_shell = if is_shell { parse_shell_state(&outcome.side_channel, passing).filter(|state| *state != shell) } else { None };
-    Ok(Ran { outcome, upper, output, started_us, started_in: cwd_text, shell, new_shell, _below: below, _signals: signals })
+    let new_shell = if is_shell {
+        parse_shell_state(&outcome.side_channel, passing).filter(|state| *state != shell)
+    } else {
+        None
+    };
+    Ok(Ran {
+        outcome,
+        upper,
+        output,
+        started_us,
+        started_in: cwd_text,
+        shell,
+        new_shell,
+        _below: below,
+        _signals: signals,
+    })
 }
 
 /// Runs the request's command in the jail, on top of the state its head points at, and records
@@ -356,14 +445,39 @@ pub(super) fn run_on(workspace: &Workspace, tree: &Tree, at: usize, head: &str, 
 ///
 /// If the jail cannot be built the command never runs and nothing is recorded.
 pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
-    let StepRequest { head, program, cwd, caller_dir, io, caller, timeout, keep, env } = request;
+    let StepRequest {
+        head,
+        program,
+        cwd,
+        caller_dir,
+        io,
+        caller,
+        timeout,
+        keep,
+        env,
+    } = request;
     let entered = precise_clock_us();
     let _lock = workspace.lock_head(&head, &program.display())?;
     let tree = workspace.load()?;
     require_open(&tree)?;
     let at = tree.head(&head)?;
     let parent = tree.nodes[at].id;
-    let ran = run_on(workspace, &tree, at, &head, entered, Run { program: &program, cwd, caller_dir, io, caller, timeout, env: &env })?;
+    let ran = run_on(
+        workspace,
+        &tree,
+        at,
+        &head,
+        entered,
+        Run {
+            program: &program,
+            cwd,
+            caller_dir,
+            io,
+            caller,
+            timeout,
+            env: &env,
+        },
+    )?;
 
     // What will not be kept in any case is not read. Sealing hashes every file.
     let sealed = match keep {
@@ -378,19 +492,51 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     };
     let rolled_back = sealed.is_some() && !kept;
 
-    let ends_in = ran.new_shell.as_ref().map_or(ran.shell.cwd.clone(), |state| state.cwd.clone());
-    let recorded = ran.output.as_ref().map(|captured| Output { id: captured.id.clone(), stdout_bytes: captured.stdout.total, stderr_bytes: captured.stderr.total });
-    let step = Step { head: head.clone(), parent, program, cwd: ran.started_in.clone(), env, keep, started_us: ran.started_us, exit, usage: ran.outcome.usage, layer: layer.clone(), shell: ran.new_shell.clone(), output: recorded };
+    let ends_in = ran
+        .new_shell
+        .as_ref()
+        .map_or(ran.shell.cwd.clone(), |state| state.cwd.clone());
+    let recorded = ran.output.as_ref().map(|captured| Output {
+        id: captured.id.clone(),
+        stdout_bytes: captured.stdout.total,
+        stderr_bytes: captured.stderr.total,
+    });
+    let step = Step {
+        head: head.clone(),
+        parent,
+        program,
+        cwd: ran.started_in.clone(),
+        env,
+        keep,
+        started_us: ran.started_us,
+        exit,
+        usage: ran.outcome.usage,
+        layer: layer.clone(),
+        shell: ran.new_shell.clone(),
+        output: recorded,
+    };
     let (tree, ()) = workspace.transact(|tree| {
         // The head lock is held, so nothing else can have moved this head. Checking costs
         // nothing and turns a broken assumption into an error instead of a wrong journal.
         if tree.head(&step.head)? != at {
-            return Err(Error::new(Kind::Busy, format!("head {:?} moved while the command ran", step.head)));
+            return Err(Error::new(
+                Kind::Busy,
+                format!("head {:?} moved while the command ran", step.head),
+            ));
         }
         Ok((vec![Event::Stepped(step)], ()))
     })?;
     let number = tree.head(&head)?;
-    Ok(StepReport { number, exit, usage: ran.outcome.usage, layer, rolled_back, output: ran.output.clone(), started_in: ran.started_in.clone(), cwd: ends_in })
+    Ok(StepReport {
+        number,
+        exit,
+        usage: ran.outcome.usage,
+        layer,
+        rolled_back,
+        output: ran.output.clone(),
+        started_in: ran.started_in.clone(),
+        cwd: ends_in,
+    })
 }
 
 #[cfg(test)]
@@ -399,11 +545,25 @@ mod tests {
 
     #[test]
     fn the_shell_state_is_the_directory_then_the_exported_variables() {
-        let state = parse_shell_state(b"/r/src\0B=2\0A=x=y\0PWD=/r/src\0SHLVL=1\0_=/usr/bin/env\0", &[]).unwrap();
+        let state = parse_shell_state(
+            b"/r/src\0B=2\0A=x=y\0PWD=/r/src\0SHLVL=1\0_=/usr/bin/env\0",
+            &[],
+        )
+        .unwrap();
         assert_eq!(state.cwd, "/r/src");
-        assert_eq!(state.env, [("A".to_string(), "x=y".to_string()), ("B".to_string(), "2".to_string())]);
+        assert_eq!(
+            state.env,
+            [
+                ("A".to_string(), "x=y".to_string()),
+                ("B".to_string(), "2".to_string())
+            ]
+        );
         // A variable that was given to this one command is not something the line set.
-        let state = parse_shell_state(b"/r\0A=1\0PIRCA_LANE=2\0", &[("PIRCA_LANE".to_string(), "2".to_string())]).unwrap();
+        let state = parse_shell_state(
+            b"/r\0A=1\0PIRCA_LANE=2\0",
+            &[("PIRCA_LANE".to_string(), "2".to_string())],
+        )
+        .unwrap();
         assert_eq!(state.env, [("A".to_string(), "1".to_string())]);
     }
 

@@ -17,7 +17,10 @@ fn is_word(ch: char) -> bool {
 impl Buffer {
     /// A buffer holding `text`, with the cursor at its end.
     pub fn from(text: &str) -> Buffer {
-        Buffer { text: text.to_string(), cursor: text.len() }
+        Buffer {
+            text: text.to_string(),
+            cursor: text.len(),
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -77,7 +80,9 @@ impl Buffer {
     }
 
     fn line_end(&self, at: usize) -> usize {
-        self.text[at..].find('\n').map_or(self.text.len(), |index| at + index)
+        self.text[at..]
+            .find('\n')
+            .map_or(self.text.len(), |index| at + index)
     }
 
     /// The start of the word at or before `at`.
@@ -142,7 +147,10 @@ impl Buffer {
         }
         let column = self.text[start..self.cursor].chars().count();
         let above = self.line_start(start - 1);
-        self.cursor = self.text[above..start - 1].char_indices().nth(column).map_or(start - 1, |(index, _)| above + index);
+        self.cursor = self.text[above..start - 1]
+            .char_indices()
+            .nth(column)
+            .map_or(start - 1, |(index, _)| above + index);
         true
     }
 
@@ -152,10 +160,15 @@ impl Buffer {
         if end == self.text.len() {
             return false;
         }
-        let column = self.text[self.line_start(self.cursor)..self.cursor].chars().count();
+        let column = self.text[self.line_start(self.cursor)..self.cursor]
+            .chars()
+            .count();
         let below = end + 1;
         let below_end = self.line_end(below);
-        self.cursor = self.text[below..below_end].char_indices().nth(column).map_or(below_end, |(index, _)| below + index);
+        self.cursor = self.text[below..below_end]
+            .char_indices()
+            .nth(column)
+            .map_or(below_end, |(index, _)| below + index);
         true
     }
 
@@ -181,7 +194,11 @@ impl Buffer {
     /// Cuts from the cursor to the end of its line, or the line break when it is at the end.
     pub fn kill_to_end(&mut self) -> String {
         let end = self.line_end(self.cursor);
-        let end = if end == self.cursor && end < self.text.len() { end + 1 } else { end };
+        let end = if end == self.cursor && end < self.text.len() {
+            end + 1
+        } else {
+            end
+        };
         self.cut(self.cursor..end)
     }
 
@@ -209,7 +226,10 @@ mod tests {
     /// A buffer written with `|` where the cursor is.
     fn at(marked: &str) -> Buffer {
         let cursor = marked.find('|').expect("the cursor is marked with |");
-        Buffer { text: marked.replace('|', ""), cursor }
+        Buffer {
+            text: marked.replace('|', ""),
+            cursor,
+        }
     }
 
     fn shown(buffer: &Buffer) -> String {
@@ -227,11 +247,23 @@ mod tests {
     #[test]
     fn typing_and_deleting() {
         assert_eq!(after("ec|o", |buffer| buffer.insert("h")), "ech|o");
-        assert_eq!(after("ech|o", |buffer| assert!(buffer.delete_back())), "ec|o");
-        assert_eq!(after("ech|o", |buffer| assert!(buffer.delete_forward())), "ech|");
+        assert_eq!(
+            after("ech|o", |buffer| assert!(buffer.delete_back())),
+            "ec|o"
+        );
+        assert_eq!(
+            after("ech|o", |buffer| assert!(buffer.delete_forward())),
+            "ech|"
+        );
         assert_eq!(after("|x", |buffer| assert!(!buffer.delete_back())), "|x");
-        assert_eq!(after("x|", |buffer| assert!(!buffer.delete_forward())), "x|");
-        assert_eq!(after("ls src/ma|", |buffer| buffer.replace(3..9, "src/main.rs ")), "ls src/main.rs |");
+        assert_eq!(
+            after("x|", |buffer| assert!(!buffer.delete_forward())),
+            "x|"
+        );
+        assert_eq!(
+            after("ls src/ma|", |buffer| buffer.replace(3..9, "src/main.rs ")),
+            "ls src/main.rs |"
+        );
     }
 
     #[test]
@@ -239,31 +271,85 @@ mod tests {
         // The second character is an e with a combining accent: two code points, one step.
         assert_eq!(after("ñe\u{0301}|日", Buffer::left), "ñ|e\u{0301}日");
         assert_eq!(after("ñ|e\u{0301}日", Buffer::right), "ñe\u{0301}|日");
-        assert_eq!(after("ñe\u{0301}|日", |buffer| assert!(buffer.delete_back())), "ñ|日");
+        assert_eq!(
+            after("ñe\u{0301}|日", |buffer| assert!(buffer.delete_back())),
+            "ñ|日"
+        );
         assert_eq!(after("ñe\u{0301}|日", Buffer::right), "ñe\u{0301}日|");
         assert_eq!(after("|ñ", Buffer::left), "|ñ");
     }
 
     #[test]
     fn moving_and_cutting_by_words() {
-        assert_eq!(after("git commit -m| msg", Buffer::word_left), "git commit -|m msg");
-        assert_eq!(after("git commit |-m msg", Buffer::word_left), "git |commit -m msg");
-        assert_eq!(after("git| commit -m", Buffer::word_right), "git commit| -m");
-        assert_eq!(after("cat src/main.rs|", |buffer| assert_eq!(buffer.kill_word_back(), "rs")), "cat src/main.|");
-        assert_eq!(after("cat |src/main.rs", |buffer| assert_eq!(buffer.kill_word_forward(), "src")), "cat |/main.rs");
+        assert_eq!(
+            after("git commit -m| msg", Buffer::word_left),
+            "git commit -|m msg"
+        );
+        assert_eq!(
+            after("git commit |-m msg", Buffer::word_left),
+            "git |commit -m msg"
+        );
+        assert_eq!(
+            after("git| commit -m", Buffer::word_right),
+            "git commit| -m"
+        );
+        assert_eq!(
+            after("cat src/main.rs|", |buffer| assert_eq!(
+                buffer.kill_word_back(),
+                "rs"
+            )),
+            "cat src/main.|"
+        );
+        assert_eq!(
+            after("cat |src/main.rs", |buffer| assert_eq!(
+                buffer.kill_word_forward(),
+                "src"
+            )),
+            "cat |/main.rs"
+        );
     }
 
     #[test]
     fn lines_inside_the_text() {
         let text = "for f in *; do\n  echo $f|\ndone";
-        assert_eq!(after(text, Buffer::home), "for f in *; do\n|  echo $f\ndone");
-        assert_eq!(after("for f in *; do\n  ec|ho $f\ndone", Buffer::end), "for f in *; do\n  echo $f|\ndone");
-        assert_eq!(after(text, |buffer| assert!(buffer.up())), "for f in |*; do\n  echo $f\ndone");
-        assert_eq!(after(text, |buffer| assert!(buffer.down())), "for f in *; do\n  echo $f\ndone|");
-        assert_eq!(after("on|e\ntwo", |buffer| assert!(!buffer.up())), "on|e\ntwo");
-        assert_eq!(after("one\ntw|o", |buffer| assert!(!buffer.down())), "one\ntw|o");
-        assert_eq!(after("ab|c\nd", |buffer| assert_eq!(buffer.kill_to_end(), "c")), "ab|\nd");
-        assert_eq!(after("ab|\nd", |buffer| assert_eq!(buffer.kill_to_end(), "\n")), "ab|d");
-        assert_eq!(after("ab\ncd|e", |buffer| assert_eq!(buffer.kill_to_start(), "cd")), "ab\n|e");
+        assert_eq!(
+            after(text, Buffer::home),
+            "for f in *; do\n|  echo $f\ndone"
+        );
+        assert_eq!(
+            after("for f in *; do\n  ec|ho $f\ndone", Buffer::end),
+            "for f in *; do\n  echo $f|\ndone"
+        );
+        assert_eq!(
+            after(text, |buffer| assert!(buffer.up())),
+            "for f in |*; do\n  echo $f\ndone"
+        );
+        assert_eq!(
+            after(text, |buffer| assert!(buffer.down())),
+            "for f in *; do\n  echo $f\ndone|"
+        );
+        assert_eq!(
+            after("on|e\ntwo", |buffer| assert!(!buffer.up())),
+            "on|e\ntwo"
+        );
+        assert_eq!(
+            after("one\ntw|o", |buffer| assert!(!buffer.down())),
+            "one\ntw|o"
+        );
+        assert_eq!(
+            after("ab|c\nd", |buffer| assert_eq!(buffer.kill_to_end(), "c")),
+            "ab|\nd"
+        );
+        assert_eq!(
+            after("ab|\nd", |buffer| assert_eq!(buffer.kill_to_end(), "\n")),
+            "ab|d"
+        );
+        assert_eq!(
+            after("ab\ncd|e", |buffer| assert_eq!(
+                buffer.kill_to_start(),
+                "cd"
+            )),
+            "ab\n|e"
+        );
     }
 }

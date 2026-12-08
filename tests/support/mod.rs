@@ -26,14 +26,24 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn new(label: &str) -> Sandbox {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let name = format!("{label}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         for part in ["root", "store", "home"] {
             fs::create_dir_all(dir.join(part)).unwrap();
         }
         let dir = dir.canonicalize().unwrap();
         fs::write(dir.join("home/secret.txt"), "a secret of the host\n").unwrap();
-        Sandbox { root: dir.join("root"), store: dir.join("store"), home: dir.join("home"), dir, env: Vec::new() }
+        Sandbox {
+            root: dir.join("root"),
+            store: dir.join("store"),
+            home: dir.join("home"),
+            dir,
+            env: Vec::new(),
+        }
     }
 
     /// A path next to the root, for copies and patches.
@@ -54,8 +64,17 @@ impl Sandbox {
     /// `pirca` with these arguments, set to run in the root with this sandbox's store and home.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pirca"));
-        command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home);
-        for unset in ["PIRCA_CRASH_AT", "PIRCA_TERM_AT", "PIRCA_SQUASH", "PIRCA_FAULT"] {
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .env("PIRCA_STORE", &self.store)
+            .env("HOME", &self.home);
+        for unset in [
+            "PIRCA_CRASH_AT",
+            "PIRCA_TERM_AT",
+            "PIRCA_SQUASH",
+            "PIRCA_FAULT",
+        ] {
             command.env_remove(unset);
         }
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
@@ -64,8 +83,17 @@ impl Sandbox {
 
     /// Runs `pirca` and makes it die at a crash point. See `src/crash.rs`.
     pub fn crash(&self, args: &[&str], point: &str) -> Output {
-        let output = self.command(args).env("PIRCA_CRASH_AT", point).output().unwrap();
-        assert!(text(&output.stderr).contains("stopping at crash point"), "pirca {args:?} never reached {point}\n{}{}", text(&output.stdout), text(&output.stderr));
+        let output = self
+            .command(args)
+            .env("PIRCA_CRASH_AT", point)
+            .output()
+            .unwrap();
+        assert!(
+            text(&output.stderr).contains("stopping at crash point"),
+            "pirca {args:?} never reached {point}\n{}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
         output
     }
 
@@ -77,14 +105,26 @@ impl Sandbox {
     /// Runs `pirca`, requires it to succeed, and returns what it printed.
     pub fn ok(&self, args: &[&str]) -> String {
         let output = self.pirca(args);
-        assert!(output.status.success(), "pirca {args:?} failed with {}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
+        assert!(
+            output.status.success(),
+            "pirca {args:?} failed with {}\n{}{}",
+            output.status,
+            text(&output.stdout),
+            text(&output.stderr)
+        );
         text(&output.stdout)
     }
 
     /// Runs `pirca`, requires it to fail with this status, and returns what it said.
     pub fn fails(&self, args: &[&str], status: i32) -> String {
         let output = self.pirca(args);
-        assert_eq!(output.status.code(), Some(status), "pirca {args:?}\n{}{}", text(&output.stdout), text(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "pirca {args:?}\n{}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
         text(&output.stderr)
     }
 
@@ -93,19 +133,40 @@ impl Sandbox {
     /// The time limit is far above what any test needs. It is there so that a script which
     /// waits for something that never comes fails its test instead of stopping the suite.
     pub fn step(&self, script: &str) -> Output {
-        self.pirca(&["run", "--root", ".", "--timeout", "300", "--", "sh", "-c", script])
+        self.pirca(&[
+            "run",
+            "--root",
+            ".",
+            "--timeout",
+            "300",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
     }
 
     /// Runs a shell script in the jail, requires status 0, and returns its output.
     pub fn step_ok(&self, script: &str) -> String {
         let output = self.step(script);
-        assert!(output.status.success(), "the step failed with {}: {script}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
+        assert!(
+            output.status.success(),
+            "the step failed with {}: {script}\n{}{}",
+            output.status,
+            text(&output.stdout),
+            text(&output.stderr)
+        );
         text(&output.stdout)
     }
 
     /// Runs a shell script in a directory outside any jail and returns its output.
     pub fn outside(&self, dir: &Path, script: &str) -> String {
-        let output = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .output()
+            .unwrap();
         text(&output.stdout)
     }
 }
@@ -114,11 +175,20 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         // To look at what a failing test left behind, with its workspace still open.
         if std::env::var_os("PIRCA_TEST_KEEP").is_some() {
-            eprintln!("kept: cd {} && PIRCA_STORE={} HOME={} pirca status", self.root.display(), self.store.display(), self.home.display());
+            eprintln!(
+                "kept: cd {} && PIRCA_STORE={} HOME={} pirca status",
+                self.root.display(),
+                self.store.display(),
+                self.home.display()
+            );
             return;
         }
         // A test can leave directories nobody may enter.
-        let _ = Command::new("chmod").arg("-R").arg("u+rwx").arg(&self.dir).output();
+        let _ = Command::new("chmod")
+            .arg("-R")
+            .arg("u+rwx")
+            .arg(&self.dir)
+            .output();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

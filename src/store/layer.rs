@@ -36,7 +36,9 @@ const OVERLAY_PREFIX: &str = "user.overlay.";
 pub enum Kind {
     File,
     /// An opaque directory hides everything older layers had under the same path.
-    Dir { opaque: bool },
+    Dir {
+        opaque: bool,
+    },
     Symlink,
     /// The name is deleted.
     Whiteout,
@@ -60,7 +62,9 @@ impl Entry {
     fn read(path: &Path, name: OsString, meta: &Metadata) -> io::Result<Entry> {
         let file_type = meta.file_type();
         let kind = if file_type.is_dir() {
-            Kind::Dir { opaque: sys::get_xattr(path, OPAQUE)?.is_some_and(|value| value == b"y") }
+            Kind::Dir {
+                opaque: sys::get_xattr(path, OPAQUE)?.is_some_and(|value| value == b"y"),
+            }
         } else if file_type.is_file() {
             Kind::File
         } else if file_type.is_symlink() {
@@ -70,7 +74,14 @@ impl Entry {
         } else {
             Kind::Special
         };
-        Ok(Entry { name, kind, mode: meta.mode() & 0o7777, size: meta.len(), inode: meta.ino(), links: meta.nlink() })
+        Ok(Entry {
+            name,
+            kind,
+            mode: meta.mode() & 0o7777,
+            size: meta.len(),
+            inode: meta.ino(),
+            links: meta.nlink(),
+        })
     }
 }
 
@@ -79,7 +90,11 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
         let item = item?;
-        entries.push(Entry::read(&item.path(), item.file_name(), &item.metadata()?)?);
+        entries.push(Entry::read(
+            &item.path(),
+            item.file_name(),
+            &item.metadata()?,
+        )?);
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
@@ -88,7 +103,8 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
 /// Whether an extended attribute is one that a command can have set on a file of its own:
 /// one of the user's, and not the kernel's bookkeeping for a mount.
 pub fn is_users_own(name: &str) -> bool {
-    (name.starts_with("user.") && !name.starts_with(OVERLAY_PREFIX)) || name.starts_with("system.posix_acl_")
+    (name.starts_with("user.") && !name.starts_with(OVERLAY_PREFIX))
+        || name.starts_with("system.posix_acl_")
 }
 
 /// Marks `path` in a layer as deleted.
@@ -158,7 +174,10 @@ pub enum Difference {
     Added,
     /// Both have it, as another kind of thing or with other content.
     Other,
-    Mode { here: u32, there: u32 },
+    Mode {
+        here: u32,
+        there: u32,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -221,17 +240,38 @@ impl Manifest {
             let bad = |what: &str| format!("manifest line {}: {what}", number + 1);
             let mut fields = line.split('\t');
             let tag = fields.next().unwrap_or_default();
-            let mode = fields.next().and_then(|mode| u32::from_str_radix(mode, 8).ok()).ok_or_else(|| bad("no mode"))?;
-            let path = PathBuf::from(OsString::from_vec(fields.next().and_then(unescape).ok_or_else(|| bad("no path"))?));
+            let mode = fields
+                .next()
+                .and_then(|mode| u32::from_str_radix(mode, 8).ok())
+                .ok_or_else(|| bad("no mode"))?;
+            let path = PathBuf::from(OsString::from_vec(
+                fields
+                    .next()
+                    .and_then(unescape)
+                    .ok_or_else(|| bad("no path"))?,
+            ));
             let what = match tag {
                 "f" => {
-                    let size = fields.next().and_then(|size| size.parse().ok()).ok_or_else(|| bad("no size"))?;
-                    let content = fields.next().and_then(Digest::from_hex).ok_or_else(|| bad("no content hash"))?;
+                    let size = fields
+                        .next()
+                        .and_then(|size| size.parse().ok())
+                        .ok_or_else(|| bad("no size"))?;
+                    let content = fields
+                        .next()
+                        .and_then(Digest::from_hex)
+                        .ok_or_else(|| bad("no content hash"))?;
                     What::File { size, content }
                 }
                 "d" => What::Dir { opaque: false },
                 "o" => What::Dir { opaque: true },
-                "l" => What::Symlink { target: PathBuf::from(OsString::from_vec(fields.next().and_then(unescape).ok_or_else(|| bad("no link target"))?)) },
+                "l" => What::Symlink {
+                    target: PathBuf::from(OsString::from_vec(
+                        fields
+                            .next()
+                            .and_then(unescape)
+                            .ok_or_else(|| bad("no link target"))?,
+                    )),
+                },
                 "w" => What::Whiteout,
                 "s" => What::Special,
                 _ => return Err(bad("unknown kind")),
@@ -252,19 +292,36 @@ impl Manifest {
     /// The paths where `other` is not this manifest, in the order of their names.
     pub fn differences(&self, other: &Manifest) -> Vec<(PathBuf, Difference)> {
         fn by_path(manifest: &Manifest) -> std::collections::BTreeMap<&Path, &Item> {
-            manifest.items.iter().map(|item| (item.path.as_path(), item)).collect()
+            manifest
+                .items
+                .iter()
+                .map(|item| (item.path.as_path(), item))
+                .collect()
         }
         let (mine, theirs) = (by_path(self), by_path(other));
         let mut found = Vec::new();
         for (path, item) in &mine {
             match theirs.get(path) {
                 None => found.push((path.to_path_buf(), Difference::Missing)),
-                Some(their) if their.what != item.what => found.push((path.to_path_buf(), Difference::Other)),
-                Some(their) if their.mode != item.mode => found.push((path.to_path_buf(), Difference::Mode { here: item.mode, there: their.mode })),
+                Some(their) if their.what != item.what => {
+                    found.push((path.to_path_buf(), Difference::Other))
+                }
+                Some(their) if their.mode != item.mode => found.push((
+                    path.to_path_buf(),
+                    Difference::Mode {
+                        here: item.mode,
+                        there: their.mode,
+                    },
+                )),
                 Some(_) => {}
             }
         }
-        found.extend(theirs.keys().filter(|path| !mine.contains_key(*path)).map(|path| (path.to_path_buf(), Difference::Added)));
+        found.extend(
+            theirs
+                .keys()
+                .filter(|path| !mine.contains_key(*path))
+                .map(|path| (path.to_path_buf(), Difference::Added)),
+        );
         found.sort_by(|a, b| a.0.cmp(&b.0));
         found
     }
@@ -342,7 +399,12 @@ pub fn scan(layer: &Path) -> Result<Manifest> {
 }
 
 fn walk(root: &Path, strip: bool) -> Result<Manifest> {
-    let mut walker = Walker { manifest: Manifest::default(), buffer: vec![0u8; 1 << 20], hashed: HashMap::new(), strip };
+    let mut walker = Walker {
+        manifest: Manifest::default(),
+        buffer: vec![0u8; 1 << 20],
+        hashed: HashMap::new(),
+        strip,
+    };
     let outcome = (|| {
         if strip {
             strip_bookkeeping(root, false)?;
@@ -382,15 +444,24 @@ impl Walker {
                             content
                         }
                     };
-                    What::File { size: entry.size, content }
+                    What::File {
+                        size: entry.size,
+                        content,
+                    }
                 }
                 Kind::Dir { opaque } => What::Dir { opaque },
-                Kind::Symlink => What::Symlink { target: fs::read_link(&path)? },
+                Kind::Symlink => What::Symlink {
+                    target: fs::read_link(&path)?,
+                },
                 Kind::Whiteout => What::Whiteout,
                 Kind::Special => What::Special,
             };
             let is_dir = matches!(what, What::Dir { .. });
-            self.manifest.items.push(Item { path: relative.clone(), mode: entry.mode, what });
+            self.manifest.items.push(Item {
+                path: relative.clone(),
+                mode: entry.mode,
+                what,
+            });
             if is_dir {
                 if self.strip {
                     strip_bookkeeping(&path, true)?;
@@ -404,8 +475,12 @@ impl Walker {
 
 /// Removes the attributes overlayfs left on `path`, except the opaque marker on a directory.
 fn strip_bookkeeping(path: &Path, keep_opaque: bool) -> io::Result<()> {
-    let stale = sys::list_xattrs(path)?.into_iter().filter(|name| name.starts_with(OVERLAY_PREFIX) && !(keep_opaque && name == OPAQUE));
-    stale.into_iter().try_for_each(|name| sys::remove_xattr(path, &name))
+    let stale = sys::list_xattrs(path)?
+        .into_iter()
+        .filter(|name| name.starts_with(OVERLAY_PREFIX) && !(keep_opaque && name == OPAQUE));
+    stale
+        .into_iter()
+        .try_for_each(|name| sys::remove_xattr(path, &name))
 }
 
 /// Says that a layer on disk is not the one the journal recorded.
@@ -425,35 +500,129 @@ mod tests {
     fn a_manifest_survives_a_round_trip_with_awkward_names() {
         let manifest = Manifest {
             items: vec![
-                Item { path: "src".into(), mode: 0o755, what: What::Dir { opaque: false } },
-                Item { path: "src/main.rs".into(), mode: 0o644, what: What::File { size: 12, content: Digest::of(b"fn main() {}") } },
-                Item { path: "build".into(), mode: 0o700, what: What::Dir { opaque: true } },
-                Item { path: "año nuevo.txt".into(), mode: 0o600, what: What::File { size: 0, content: Digest::of(b"") } },
-                Item { path: name(b"tab\there\nand a newline"), mode: 0o644, what: What::Whiteout },
-                Item { path: name(b"not-utf8-\xff\xfe"), mode: 0o644, what: What::Special },
-                Item { path: name(b"back\\slash"), mode: 0o777, what: What::Symlink { target: name(b"../elsewhere\t\xc3") } },
+                Item {
+                    path: "src".into(),
+                    mode: 0o755,
+                    what: What::Dir { opaque: false },
+                },
+                Item {
+                    path: "src/main.rs".into(),
+                    mode: 0o644,
+                    what: What::File {
+                        size: 12,
+                        content: Digest::of(b"fn main() {}"),
+                    },
+                },
+                Item {
+                    path: "build".into(),
+                    mode: 0o700,
+                    what: What::Dir { opaque: true },
+                },
+                Item {
+                    path: "año nuevo.txt".into(),
+                    mode: 0o600,
+                    what: What::File {
+                        size: 0,
+                        content: Digest::of(b""),
+                    },
+                },
+                Item {
+                    path: name(b"tab\there\nand a newline"),
+                    mode: 0o644,
+                    what: What::Whiteout,
+                },
+                Item {
+                    path: name(b"not-utf8-\xff\xfe"),
+                    mode: 0o644,
+                    what: What::Special,
+                },
+                Item {
+                    path: name(b"back\\slash"),
+                    mode: 0o777,
+                    what: What::Symlink {
+                        target: name(b"../elsewhere\t\xc3"),
+                    },
+                },
             ],
         };
         let text = manifest.encode();
-        assert_eq!(text.lines().count(), manifest.items.len(), "one line per path, whatever the names contain");
-        assert!(text.contains("año nuevo.txt"), "readable names stay readable");
+        assert_eq!(
+            text.lines().count(),
+            manifest.items.len(),
+            "one line per path, whatever the names contain"
+        );
+        assert!(
+            text.contains("año nuevo.txt"),
+            "readable names stay readable"
+        );
         assert_eq!(Manifest::decode(&text).unwrap(), manifest);
-        assert_eq!(manifest.totals(), Totals { written: 4, deleted: 1, bytes: 12 });
+        assert_eq!(
+            manifest.totals(),
+            Totals {
+                written: 4,
+                deleted: 1,
+                bytes: 12
+            }
+        );
     }
 
     #[test]
     fn the_digest_changes_with_any_field() {
-        let item = |mode, content: &[u8]| Item { path: "a".into(), mode, what: What::File { size: content.len() as u64, content: Digest::of(content) } };
-        let base = Manifest { items: vec![item(0o644, b"x")] }.digest();
-        assert_ne!(base, Manifest { items: vec![item(0o755, b"x")] }.digest());
-        assert_ne!(base, Manifest { items: vec![item(0o644, b"y")] }.digest());
-        assert_ne!(base, Manifest { items: vec![Item { path: "a".into(), mode: 0o644, what: What::Whiteout }] }.digest());
+        let item = |mode, content: &[u8]| Item {
+            path: "a".into(),
+            mode,
+            what: What::File {
+                size: content.len() as u64,
+                content: Digest::of(content),
+            },
+        };
+        let base = Manifest {
+            items: vec![item(0o644, b"x")],
+        }
+        .digest();
+        assert_ne!(
+            base,
+            Manifest {
+                items: vec![item(0o755, b"x")]
+            }
+            .digest()
+        );
+        assert_ne!(
+            base,
+            Manifest {
+                items: vec![item(0o644, b"y")]
+            }
+            .digest()
+        );
+        assert_ne!(
+            base,
+            Manifest {
+                items: vec![Item {
+                    path: "a".into(),
+                    mode: 0o644,
+                    what: What::Whiteout
+                }]
+            }
+            .digest()
+        );
     }
 
     #[test]
     fn malformed_manifests_are_refused() {
-        for text in ["x\t644\ta\n", "f\t644\ta\n", "f\t644\ta\t1\tnot-a-hash\n", "d\t9z\ta\n", "d\t755\n", "d\t755\ta\textra\n", "d\t755\tbad\\escape\n", "d\t755\tcut\\x4\n"] {
-            assert!(Manifest::decode(text).is_err(), "{text:?} should be refused");
+        for text in [
+            "x\t644\ta\n",
+            "f\t644\ta\n",
+            "f\t644\ta\t1\tnot-a-hash\n",
+            "d\t9z\ta\n",
+            "d\t755\n",
+            "d\t755\ta\textra\n",
+            "d\t755\tbad\\escape\n",
+            "d\t755\tcut\\x4\n",
+        ] {
+            assert!(
+                Manifest::decode(text).is_err(),
+                "{text:?} should be refused"
+            );
         }
     }
 }

@@ -19,12 +19,20 @@ pub enum Json {
 
 impl Json {
     pub fn object<K: Into<String>>(fields: impl IntoIterator<Item = (K, Json)>) -> Json {
-        Json::Object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect())
+        Json::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        )
     }
 
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
-            Json::Object(fields) => fields.iter().find(|(name, _)| name == key).map(|(_, value)| value),
+            Json::Object(fields) => fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
             _ => None,
         }
     }
@@ -53,14 +61,20 @@ impl Json {
     /// The number as an unsigned integer, when it is one.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Num(value) if *value >= 0.0 && value.fract() == 0.0 && *value <= 9_007_199_254_740_992.0 => Some(*value as u64),
+            Json::Num(value)
+                if *value >= 0.0 && value.fract() == 0.0 && *value <= 9_007_199_254_740_992.0 =>
+            {
+                Some(*value as u64)
+            }
             _ => None,
         }
     }
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Json::Num(value) if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 => Some(*value as i64),
+            Json::Num(value) if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 => {
+                Some(*value as i64)
+            }
             _ => None,
         }
     }
@@ -117,7 +131,10 @@ impl Json {
     }
 
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut parser = Parser { bytes: text.as_bytes(), at: 0 };
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            at: 0,
+        };
         let value = parser.value(0)?;
         parser.skip_space();
         if parser.at != parser.bytes.len() {
@@ -301,16 +318,29 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Json, String> {
         let start = self.at;
-        while matches!(self.bytes.get(self.at), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+        while matches!(
+            self.bytes.get(self.at),
+            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        ) {
             self.at += 1;
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.at]).expect("number characters are ASCII");
-        text.parse::<f64>().ok().filter(|value| value.is_finite()).map(Json::Num).ok_or_else(|| self.error("malformed number"))
+        let text =
+            std::str::from_utf8(&self.bytes[start..self.at]).expect("number characters are ASCII");
+        text.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Json::Num)
+            .ok_or_else(|| self.error("malformed number"))
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
-        let digits = self.bytes.get(self.at..self.at + 4).and_then(|digits| std::str::from_utf8(digits).ok());
-        let value = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok()).ok_or_else(|| self.error("malformed \\u escape"))?;
+        let digits = self
+            .bytes
+            .get(self.at..self.at + 4)
+            .and_then(|digits| std::str::from_utf8(digits).ok());
+        let value = digits
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .ok_or_else(|| self.error("malformed \\u escape"))?;
         self.at += 4;
         Ok(value)
     }
@@ -320,12 +350,18 @@ impl Parser<'_> {
         let mut out = String::new();
         loop {
             let start = self.at;
-            while !matches!(self.bytes.get(self.at), None | Some(b'"' | b'\\' | 0..=0x1f)) {
+            while !matches!(
+                self.bytes.get(self.at),
+                None | Some(b'"' | b'\\' | 0..=0x1f)
+            ) {
                 self.at += 1;
             }
             // The input is a `&str`, and the scan stops only at ASCII bytes, so this slice
             // starts and ends on character boundaries.
-            out.push_str(std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| self.error("invalid UTF-8"))?);
+            out.push_str(
+                std::str::from_utf8(&self.bytes[start..self.at])
+                    .map_err(|_| self.error("invalid UTF-8"))?,
+            );
             match self.bytes.get(self.at) {
                 Some(b'"') => {
                     self.at += 1;
@@ -333,7 +369,10 @@ impl Parser<'_> {
                 }
                 Some(b'\\') => {
                     self.at += 1;
-                    let escape = *self.bytes.get(self.at).ok_or_else(|| self.error("unfinished escape"))?;
+                    let escape = *self
+                        .bytes
+                        .get(self.at)
+                        .ok_or_else(|| self.error("unfinished escape"))?;
                     self.at += 1;
                     match escape {
                         b'"' => out.push('"'),
@@ -357,7 +396,10 @@ impl Parser<'_> {
                                 }
                                 code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                             }
-                            out.push(char::from_u32(code).ok_or_else(|| self.error("unpaired surrogate"))?);
+                            out.push(
+                                char::from_u32(code)
+                                    .ok_or_else(|| self.error("unpaired surrogate"))?,
+                            );
                         }
                         _ => return Err(self.error("unknown escape")),
                     }
@@ -393,7 +435,10 @@ mod tests {
 
     #[test]
     fn reads_escapes_and_surrogate_pairs() {
-        assert_eq!(Json::parse(r#""áñ 😀 \/""#).unwrap(), Json::Str("áñ 😀 /".into()));
+        assert_eq!(
+            Json::parse(r#""áñ 😀 \/""#).unwrap(),
+            Json::Str("áñ 😀 /".into())
+        );
         assert_eq!(Json::parse("\"áñ 😀\"").unwrap(), Json::Str("áñ 😀".into()));
     }
 
@@ -404,16 +449,36 @@ mod tests {
 
     #[test]
     fn numbers() {
-        assert_eq!(Json::parse("1765200000000").unwrap().as_u64(), Some(1_765_200_000_000));
+        assert_eq!(
+            Json::parse("1765200000000").unwrap().as_u64(),
+            Some(1_765_200_000_000)
+        );
         assert_eq!(Json::parse("-3").unwrap().as_i64(), Some(-3));
         assert_eq!(Json::parse("2.5").unwrap().as_u64(), None);
         assert_eq!(Json::parse("1e3").unwrap().as_u64(), Some(1000));
-        assert_eq!(Json::from(1_765_200_000_000u64).to_string(), "1765200000000");
+        assert_eq!(
+            Json::from(1_765_200_000_000u64).to_string(),
+            "1765200000000"
+        );
     }
 
     #[test]
     fn refuses_malformed_input() {
-        for bad in ["", "{", "[1,]", r#"{"a"}"#, r#"{"a":1,}"#, "tru", "1 2", r#""\x""#, r#""\ud83d""#, "\"a\nb\"", "--1", "[1 2]", "nul"] {
+        for bad in [
+            "",
+            "{",
+            "[1,]",
+            r#"{"a"}"#,
+            r#"{"a":1,}"#,
+            "tru",
+            "1 2",
+            r#""\x""#,
+            r#""\ud83d""#,
+            "\"a\nb\"",
+            "--1",
+            "[1 2]",
+            "nul",
+        ] {
             assert!(Json::parse(bad).is_err(), "{bad:?} should not parse");
         }
     }
@@ -421,7 +486,9 @@ mod tests {
     #[test]
     fn refuses_input_nested_too_deeply() {
         let deep = "[".repeat(MAX_DEPTH + 2);
-        assert!(Json::parse(&deep).unwrap_err().contains("nested too deeply"));
+        assert!(Json::parse(&deep)
+            .unwrap_err()
+            .contains("nested too deeply"));
     }
 
     #[test]

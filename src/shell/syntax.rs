@@ -9,7 +9,8 @@
 /// colon and a letter. A colon followed by anything else is the shell's own `:` command.
 pub fn command(line: &str) -> Option<&str> {
     let rest = line.strip_prefix(':')?;
-    rest.starts_with(|first: char| first.is_ascii_alphabetic()).then_some(rest)
+    rest.starts_with(|first: char| first.is_ascii_alphabetic())
+        .then_some(rest)
 }
 
 /// True when a shell would run `text` as it stands: every quote is closed, every
@@ -58,9 +59,7 @@ pub fn is_complete(text: &str) -> bool {
                 quote = Some(ch);
                 last = [last[1], 'x'];
             }
-            '#' if at_word_start => {
-                while chars.next_if(|next| *next != '\n').is_some() {}
-            }
+            '#' if at_word_start => while chars.next_if(|next| *next != '\n').is_some() {},
             '<' if chars.peek() == Some(&'<') => {
                 chars.next();
                 if chars.next_if_eq(&'<').is_some() {
@@ -69,7 +68,10 @@ pub fn is_complete(text: &str) -> bool {
                     continue;
                 }
                 let strip_tabs = chars.next_if_eq(&'-').is_some();
-                while chars.next_if(|next| *next == ' ' || *next == '\t').is_some() {}
+                while chars
+                    .next_if(|next| *next == ' ' || *next == '\t')
+                    .is_some()
+                {}
                 let mut word = String::new();
                 let mut word_quote = None;
                 while let Some(next) = chars.peek().copied() {
@@ -101,7 +103,11 @@ pub fn is_complete(text: &str) -> bool {
                             }
                             line.push(next);
                         }
-                        let line = if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
+                        let line = if strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
                         if line == word {
                             break;
                         }
@@ -169,10 +175,16 @@ pub struct Word {
 }
 
 /// Words after which the name of a command follows, not an argument.
-const BEFORE_A_COMMAND: &[&str] = &["sudo", "exec", "time", "then", "do", "else", "elif", "if", "while", "until", "!", "{", "command", "builtin", "nohup", "xargs", "env"];
+const BEFORE_A_COMMAND: &[&str] = &[
+    "sudo", "exec", "time", "then", "do", "else", "elif", "if", "while", "until", "!", "{",
+    "command", "builtin", "nohup", "xargs", "env",
+];
 
 pub fn word_at(text: &str, cursor: usize) -> Word {
-    let mut word = Word { names_a_command: true, ..Word::default() };
+    let mut word = Word {
+        names_a_command: true,
+        ..Word::default()
+    };
     // The quote that is open, and whether a word is being read.
     let mut quote = None;
     let mut in_word = false;
@@ -183,7 +195,18 @@ pub fn word_at(text: &str, cursor: usize) -> Word {
     while let Some((index, ch)) = chars.next() {
         let after = index + ch.len_utf8();
         if !in_word && quote.is_none() && !ch.is_whitespace() && !";|&(\n".contains(ch) {
-            word = Word { start: index, tail: index, names_a_command: first, command: if first { String::new() } else { command.clone() }, tilde: ch == '~', ..Word::default() };
+            word = Word {
+                start: index,
+                tail: index,
+                names_a_command: first,
+                command: if first {
+                    String::new()
+                } else {
+                    command.clone()
+                },
+                tilde: ch == '~',
+                ..Word::default()
+            };
             in_word = true;
         }
         // A character that is part of the word's value, whatever made it so.
@@ -223,7 +246,8 @@ pub fn word_at(text: &str, cursor: usize) -> Word {
                     // A word has ended. What follows it is an argument, unless the word was
                     // an assignment or something that takes a command after it.
                     if in_word && word.names_a_command {
-                        first = word.value.contains('=') || BEFORE_A_COMMAND.contains(&word.value.as_str());
+                        first = word.value.contains('=')
+                            || BEFORE_A_COMMAND.contains(&word.value.as_str());
                         if !first {
                             command = word.value.clone();
                         }
@@ -235,7 +259,13 @@ pub fn word_at(text: &str, cursor: usize) -> Word {
         }
     }
     if !in_word && quote.is_none() {
-        word = Word { start: cursor, tail: cursor, names_a_command: first, command: if first { String::new() } else { command }, ..Word::default() };
+        word = Word {
+            start: cursor,
+            tail: cursor,
+            names_a_command: first,
+            command: if first { String::new() } else { command },
+            ..Word::default()
+        };
     }
     word
 }
@@ -264,10 +294,33 @@ mod tests {
 
     #[test]
     fn a_line_is_ready_when_nothing_is_left_open() {
-        for ready in ["", "ls", "echo 'a b' \"c d\"", "echo it\\'s", "a | b", "a && b || c", "sleep 1 &", "echo x # it's a comment", "echo \"$(echo \"nested\")\"", "cat <<< 'here string'", ":undo 2", ":diff 'x"] {
+        for ready in [
+            "",
+            "ls",
+            "echo 'a b' \"c d\"",
+            "echo it\\'s",
+            "a | b",
+            "a && b || c",
+            "sleep 1 &",
+            "echo x # it's a comment",
+            "echo \"$(echo \"nested\")\"",
+            "cat <<< 'here string'",
+            ":undo 2",
+            ":diff 'x",
+        ] {
             assert!(is_complete(ready), "{ready:?} is ready to run");
         }
-        for open in ["echo 'a", "echo \"a", "echo a \\", "a |", "a &&", "a ||", "echo \"it's", "echo 'x' \"y", "echo a \\\n"] {
+        for open in [
+            "echo 'a",
+            "echo \"a",
+            "echo a \\",
+            "a |",
+            "a &&",
+            "a ||",
+            "echo \"it's",
+            "echo 'x' \"y",
+            "echo a \\\n",
+        ] {
             assert!(!is_complete(open), "{open:?} goes on");
         }
         // Text may go on after a line break and still be complete.
@@ -282,7 +335,9 @@ mod tests {
         assert!(!is_complete("cat <<EOF\none\nEOF2\n"));
         assert!(is_complete("cat <<EOF\none\nEOF"));
         assert!(is_complete("cat <<EOF\none\nEOF\n"));
-        assert!(is_complete("cat > f <<'END' && echo ok\nit's \"raw\" | text\nEND"));
+        assert!(is_complete(
+            "cat > f <<'END' && echo ok\nit's \"raw\" | text\nEND"
+        ));
         assert!(!is_complete("cat <<-EOF\n\tone\n  EOF"));
         assert!(is_complete("cat <<-EOF\n\tone\n\tEOF"));
         // Two on one line end in the order they were announced.
@@ -302,7 +357,10 @@ mod tests {
 
     #[test]
     fn the_arguments_of_a_command_split_like_shell_words() {
-        assert_eq!(words("diff --step 3  'my file.txt' a\\ b \"c \\\" d\"").unwrap(), ["diff", "--step", "3", "my file.txt", "a b", "c \" d"]);
+        assert_eq!(
+            words("diff --step 3  'my file.txt' a\\ b \"c \\\" d\"").unwrap(),
+            ["diff", "--step", "3", "my file.txt", "a b", "c \" d"]
+        );
         assert_eq!(words("fork ''").unwrap(), ["fork", ""]);
         assert_eq!(words("  ").unwrap(), Vec::<String>::new());
         assert_eq!(words("diff 'open").unwrap_err(), "a ' is not closed");
@@ -314,27 +372,67 @@ mod tests {
         let at = |marked: &str| {
             let text = marked.replace('^', "");
             let word = word_at(&text, text.len());
-            assert_eq!(word.tail, marked.find('^').expect("the tail is marked"), "the tail of {text:?}");
+            assert_eq!(
+                word.tail,
+                marked.find('^').expect("the tail is marked"),
+                "the tail of {text:?}"
+            );
             word
         };
         let word = at("^gi");
-        assert_eq!((word.start, word.value.as_str(), word.names_a_command, word.command.as_str()), (0, "gi", true, ""));
+        assert_eq!(
+            (
+                word.start,
+                word.value.as_str(),
+                word.names_a_command,
+                word.command.as_str()
+            ),
+            (0, "gi", true, "")
+        );
         let word = at("git ^sta");
-        assert_eq!((word.start, word.value.as_str(), word.names_a_command, word.command.as_str()), (4, "sta", false, "git"));
+        assert_eq!(
+            (
+                word.start,
+                word.value.as_str(),
+                word.names_a_command,
+                word.command.as_str()
+            ),
+            (4, "sta", false, "git")
+        );
         let word = at("git ^");
-        assert_eq!((word.start, word.value.as_str(), word.names_a_command, word.command.as_str()), (4, "", false, "git"));
+        assert_eq!(
+            (
+                word.start,
+                word.value.as_str(),
+                word.names_a_command,
+                word.command.as_str()
+            ),
+            (4, "", false, "git")
+        );
         let word = at("cat src/^ma");
-        assert_eq!((word.start, word.value.as_str(), word.tail_quote), (4, "src/ma", None));
+        assert_eq!(
+            (word.start, word.value.as_str(), word.tail_quote),
+            (4, "src/ma", None)
+        );
         let word = at("cat ^my\\ fi");
         assert_eq!((word.value.as_str(), word.tail_quote), ("my fi", None));
         let word = at("cat \"^my fi");
-        assert_eq!((word.start, word.value.as_str(), word.tail_quote), (4, "my fi", Some('"')));
+        assert_eq!(
+            (word.start, word.value.as_str(), word.tail_quote),
+            (4, "my fi", Some('"'))
+        );
         let word = at("cat '^it");
         assert_eq!((word.value.as_str(), word.tail_quote), ("it", Some('\'')));
         let word = at("cat \"my dir/^fi");
-        assert_eq!((word.value.as_str(), word.tail_quote), ("my dir/fi", Some('"')));
+        assert_eq!(
+            (word.value.as_str(), word.tail_quote),
+            ("my dir/fi", Some('"'))
+        );
         let word = at("cat my\\ dir/\"^fi le");
-        assert_eq!((word.value.as_str(), word.tail_quote), ("my dir/fi le", Some('"')));
+        assert_eq!(
+            (word.value.as_str(), word.tail_quote),
+            ("my dir/fi le", Some('"'))
+        );
         let word = at("cat \"my dir\"/^fi");
         assert_eq!((word.value.as_str(), word.tail_quote), ("my dir/fi", None));
         let word = at("cd \"a b\" ^c");
@@ -342,11 +440,27 @@ mod tests {
         let word = at("ls ~/^pro");
         assert_eq!((word.value.as_str(), word.tilde), ("~/pro", true));
         assert!(!at("ls \"~/^pro").tilde, "a tilde inside quotes is a tilde");
-        for text in ["make && ca", "a | ca", "a; ca", "(ca", "X=1 ca", "sudo ca", "if true; then ca", "a\nca", "while ca"] {
-            assert!(word_at(text, text.len()).names_a_command, "{text:?} ends in the name of a command");
+        for text in [
+            "make && ca",
+            "a | ca",
+            "a; ca",
+            "(ca",
+            "X=1 ca",
+            "sudo ca",
+            "if true; then ca",
+            "a\nca",
+            "while ca",
+        ] {
+            assert!(
+                word_at(text, text.len()).names_a_command,
+                "{text:?} ends in the name of a command"
+            );
         }
         let word = word_at("X=1 make -j ta", 14);
-        assert_eq!((word.names_a_command, word.command.as_str()), (false, "make"));
+        assert_eq!(
+            (word.names_a_command, word.command.as_str()),
+            (false, "make")
+        );
         // The cursor decides, not the end of the text.
         assert_eq!(word_at("cat src/ma other", 10).value, "src/ma");
     }
@@ -356,12 +470,31 @@ mod tests {
         assert_eq!(escaped("plain-name_1.txt", None), "plain-name_1.txt");
         assert_eq!(escaped("my file (1).txt", None), "my\\ file\\ \\(1\\).txt");
         assert_eq!(escaped("it's", Some('\'')), "it'\\''s");
-        assert_eq!(escaped("cost $5 \"now\"", Some('"')), "cost \\$5 \\\"now\\\"");
+        assert_eq!(
+            escaped("cost $5 \"now\"", Some('"')),
+            "cost \\$5 \\\"now\\\""
+        );
         // What `escaped` writes, `words` reads back.
-        for name in ["a b", "it's", "x\"y", "$HOME", "a\\b", "ñu (1)", "tab\there"] {
-            assert_eq!(words(&escaped(name, None)).unwrap(), [name], "{name:?} outside quotes");
+        for name in [
+            "a b",
+            "it's",
+            "x\"y",
+            "$HOME",
+            "a\\b",
+            "ñu (1)",
+            "tab\there",
+        ] {
+            assert_eq!(
+                words(&escaped(name, None)).unwrap(),
+                [name],
+                "{name:?} outside quotes"
+            );
             for quote in ['\'', '"'] {
-                assert_eq!(words(&format!("{quote}{}{quote}", escaped(name, Some(quote)))).unwrap(), [name], "{name:?} inside {quote}");
+                assert_eq!(
+                    words(&format!("{quote}{}{quote}", escaped(name, Some(quote)))).unwrap(),
+                    [name],
+                    "{name:?} inside {quote}"
+                );
             }
         }
     }

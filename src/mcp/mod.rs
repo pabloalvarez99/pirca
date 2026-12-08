@@ -72,11 +72,20 @@ pub fn serve(options: Options) -> Result<i32> {
     }
     let store = Store::locate()?;
     let wire = Wire::open().context(|| "taking standard output for the protocol".into())?;
-    let mut server = Server { options, store, wire, stopped_by: None };
+    let mut server = Server {
+        options,
+        store,
+        wire,
+        stopped_by: None,
+    };
     while let Some(incoming) = server.wire.next() {
         let answer = match incoming {
             Incoming::Message(message) => server.answer(&message),
-            Incoming::Malformed(why) => Some(wire::failure(None, wire::PARSE_ERROR, &format!("this line is not a JSON-RPC message: {why}"))),
+            Incoming::Malformed(why) => Some(wire::failure(
+                None,
+                wire::PARSE_ERROR,
+                &format!("this line is not a JSON-RPC message: {why}"),
+            )),
         };
         if let Some(answer) = answer {
             server.wire.send(&answer);
@@ -94,14 +103,32 @@ impl Server {
         let Some(method) = message.get("method").and_then(Json::as_str) else {
             return match message {
                 // An answer to a request. This server sends none, so there is nothing to do.
-                Json::Object(_) if message.get("result").is_some() || message.get("error").is_some() => None,
-                Json::Array(_) => Some(wire::failure(None, wire::INVALID_REQUEST, "pirca takes one message per line, and this line is a batch of them")),
-                _ => Some(wire::failure(wire::id_of(message), wire::INVALID_REQUEST, "a message needs a method")),
+                Json::Object(_)
+                    if message.get("result").is_some() || message.get("error").is_some() =>
+                {
+                    None
+                }
+                Json::Array(_) => Some(wire::failure(
+                    None,
+                    wire::INVALID_REQUEST,
+                    "pirca takes one message per line, and this line is a batch of them",
+                )),
+                _ => Some(wire::failure(
+                    wire::id_of(message),
+                    wire::INVALID_REQUEST,
+                    "a message needs a method",
+                )),
             };
         };
         let Some(id) = wire::id_of(message) else {
             // A notification. None of them changes what this server does.
-            return message.get("id").map(|_| wire::failure(None, wire::INVALID_REQUEST, "the id of a request must be a string or a whole number"));
+            return message.get("id").map(|_| {
+                wire::failure(
+                    None,
+                    wire::INVALID_REQUEST,
+                    "the id of a request must be a string or a whole number",
+                )
+            });
         };
         let params = message.get("params").unwrap_or(&Json::Null);
         match method {
@@ -111,7 +138,11 @@ impl Server {
                 Ok(answer) => answer.map(|answer| wire::result(id, answer)),
                 Err(wrong) => Some(wire::failure(Some(id), wire::INVALID_PARAMS, &wrong)),
             },
-            _ => Some(wire::failure(Some(id), wire::METHOD_NOT_FOUND, &format!("pirca has no method {method}"))),
+            _ => Some(wire::failure(
+                Some(id),
+                wire::METHOD_NOT_FOUND,
+                &format!("pirca has no method {method}"),
+            )),
         }
     }
 
@@ -119,11 +150,24 @@ impl Server {
         // The client's revision when this server speaks it, and otherwise the newest one it
         // does speak. The client then decides whether it can go on.
         let asked = params.get("protocolVersion").and_then(Json::as_str);
-        let version = VERSIONS.iter().find(|version| Some(**version) == asked).unwrap_or(&VERSIONS[0]);
+        let version = VERSIONS
+            .iter()
+            .find(|version| Some(**version) == asked)
+            .unwrap_or(&VERSIONS[0]);
         Json::object([
             ("protocolVersion", Json::from(*version)),
-            ("capabilities", Json::object([("tools", Json::Object(Vec::new()))])),
-            ("serverInfo", Json::object([("name", Json::from("pirca")), ("title", "pirca, a transactional shell".into()), ("version", env!("CARGO_PKG_VERSION").into())])),
+            (
+                "capabilities",
+                Json::object([("tools", Json::Object(Vec::new()))]),
+            ),
+            (
+                "serverInfo",
+                Json::object([
+                    ("name", Json::from("pirca")),
+                    ("title", "pirca, a transactional shell".into()),
+                    ("version", env!("CARGO_PKG_VERSION").into()),
+                ]),
+            ),
             ("instructions", self.instructions().into()),
         ])
     }
@@ -131,9 +175,21 @@ impl Server {
     /// What the agent is told once, before it sees the tools.
     fn instructions(&self) -> String {
         let outlook = self.outlook();
-        let committed = if self.options.may_end { "the workspace is committed, which `commit` does" } else { "a person commits the workspace from a terminal" };
-        let network = if outlook.host_network { "They use the network of the machine." } else { "They have no network." };
-        let shared = if outlook.shares { " The operator shared some directories outside of the workspace with them, and those are written for real." } else { "" };
+        let committed = if self.options.may_end {
+            "the workspace is committed, which `commit` does"
+        } else {
+            "a person commits the workspace from a terminal"
+        };
+        let network = if outlook.host_network {
+            "They use the network of the machine."
+        } else {
+            "They have no network."
+        };
+        let shared = if outlook.shares {
+            " The operator shared some directories outside of the workspace with them, and those are written for real."
+        } else {
+            ""
+        };
         format!(
             "Commands that `exec` runs work on a copy-on-write view of {}. They can read and change every file there, and no change reaches the real directory until {committed}. \
              Outside of it they see the operating system, read-only, and a home directory with the toolchains in it and none of the user's other files. {network}{shared} \
@@ -146,14 +202,19 @@ impl Server {
 
     fn list(&self) -> Json {
         let outlook = self.outlook();
-        let described: Vec<Json> = tools::offered(self.options.may_end).map(|tool| tool.describe(outlook.host_network, outlook.shares)).collect();
+        let described: Vec<Json> = tools::offered(self.options.may_end)
+            .map(|tool| tool.describe(outlook.host_network, outlook.shares))
+            .collect();
         Json::object([("tools", Json::from(described))])
     }
 
     /// Runs a tool. `Ok(None)` when the client took the call back while it ran, and so
     /// wants no answer. `Err` when the call names no tool this server offers.
     fn call(&mut self, id: &Json, params: &Json) -> std::result::Result<Option<Json>, String> {
-        let name = params.get("name").and_then(Json::as_str).ok_or("a call needs the name of a tool")?;
+        let name = params
+            .get("name")
+            .and_then(Json::as_str)
+            .ok_or("a call needs the name of a tool")?;
         let tool = tools::offered(self.options.may_end).find(|tool| tool.name == name).ok_or_else(|| match tools::offered(true).any(|tool| tool.name == name) {
             true => format!("this server does not offer `{name}`. It was started without --allow-commit, so only a person ends the workspace, from a terminal."),
             false => format!("there is no tool `{name}`"),
@@ -168,7 +229,10 @@ impl Server {
             Err(wrong) => (format!("{wrong}\n"), true),
         };
         let content = Json::object([("type", Json::from("text")), ("text", text.into())]);
-        Ok(Some(Json::object([("content", Json::from(vec![content])), ("isError", failed.into())])))
+        Ok(Some(Json::object([
+            ("content", Json::from(vec![content])),
+            ("isError", failed.into()),
+        ])))
     }
 
     /// The directory that names the workspace: the root the operator gave, or where the
@@ -181,7 +245,12 @@ impl Server {
     /// opened it. A workspace that a person committed or discarded is followed by a new
     /// one, so the agent's work goes on.
     fn workspace_to_run_in(&self) -> Result<(Workspace, bool)> {
-        let (workspace, opened) = ops::find_or_open(&self.store, &self.options.dir, self.options.root.as_deref(), &self.options.policy)?;
+        let (workspace, opened) = ops::find_or_open(
+            &self.store,
+            &self.options.dir,
+            self.options.root.as_deref(),
+            &self.options.policy,
+        )?;
         if opened {
             ops::announce(&workspace);
         }
@@ -196,11 +265,23 @@ impl Server {
     /// What commands will run on and reach, as far as that is known before one runs: the
     /// open workspace when there is one, and otherwise what the server was started with.
     fn outlook(&self) -> Outlook {
-        let open = self.open_workspace().ok().and_then(|workspace| workspace.load().ok().map(|tree| (workspace.root.clone(), tree.opened.policy)));
+        let open = self.open_workspace().ok().and_then(|workspace| {
+            workspace
+                .load()
+                .ok()
+                .map(|tree| (workspace.root.clone(), tree.opened.policy))
+        });
         match open {
-            Some((root, policy)) => Outlook { root, host_network: policy.network == Network::Host, shares: !policy.shared.is_empty() },
+            Some((root, policy)) => Outlook {
+                root,
+                host_network: policy.network == Network::Host,
+                shares: !policy.shared.is_empty(),
+            },
             None => Outlook {
-                root: self.options.root.as_ref().map_or_else(|| ops::default_root(&self.options.dir), |root| root.canonicalize().unwrap_or_else(|_| root.clone())),
+                root: self.options.root.as_ref().map_or_else(
+                    || ops::default_root(&self.options.dir),
+                    |root| root.canonicalize().unwrap_or_else(|_| root.clone()),
+                ),
                 host_network: self.options.policy.host_network,
                 shares: !self.options.policy.shared.is_empty(),
             },

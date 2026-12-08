@@ -88,10 +88,29 @@ fn creates(mount: &Mount) -> Option<&Path> {
 impl Inside {
     /// The jail as the commands that `head` runs at `state` see it.
     pub fn at(workspace: &Workspace, tree: &Tree, head: &str, state: usize) -> Result<Inside> {
-        let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(head)?);
+        let (layers, home, tmp) = (
+            workspace.layers_dir(),
+            workspace.home_dir(),
+            workspace.tmp_dir(head)?,
+        );
         // Only the table is wanted, so nothing is created for the views that would be written to.
-        let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, squash: None, home: &home, tmp: &tmp }, &[], &mut |_| Ok(PathBuf::new()))?;
-        Ok(Inside { root: workspace.root.clone(), view: View::at(workspace, tree, state)?, mounts: spec.mounts })
+        let spec = policy::spec(
+            &tree.opened.policy,
+            &Dirs {
+                root: &workspace.root,
+                layers: &layers,
+                squash: None,
+                home: &home,
+                tmp: &tmp,
+            },
+            &[],
+            &mut |_| Ok(PathBuf::new()),
+        )?;
+        Ok(Inside {
+            root: workspace.root.clone(),
+            view: View::at(workspace, tree, state)?,
+            mounts: spec.mounts,
+        })
     }
 
     /// Follows `path`, which is normalized, to what the jail has there. The last mount in the
@@ -101,17 +120,30 @@ impl Inside {
             return Place::Nothing;
         }
         // With no mount at or above it, a path exists only as the parent of a mount.
-        let mut place = if self.mounts.iter().filter_map(creates).any(|target| target.starts_with(path)) { Place::Bare } else { Place::Nothing };
+        let mut place = if self
+            .mounts
+            .iter()
+            .filter_map(creates)
+            .any(|target| target.starts_with(path))
+        {
+            Place::Bare
+        } else {
+            Place::Nothing
+        };
         for mount in &self.mounts {
             let target = match mount {
                 Mount::Mask { target } => target.as_path(),
                 other => creates(other).expect("every other mount creates its target"),
             };
-            let Ok(below) = path.strip_prefix(target) else { continue };
+            let Ok(below) = path.strip_prefix(target) else {
+                continue;
+            };
             let at_target = below.as_os_str().is_empty();
             place = match mount {
                 Mount::Bind { source, .. } => Place::Host(source.join(below)),
-                Mount::Overlay { target, .. } if *target == self.root => self.transaction(below, hops),
+                Mount::Overlay { target, .. } if *target == self.root => {
+                    self.transaction(below, hops)
+                }
                 Mount::Overlay { base, .. } => Place::Host(base.join(below)),
                 Mount::Symlink { target, points_to } => {
                     let parent = target.parent().unwrap_or(Path::new("/"));
@@ -164,13 +196,21 @@ impl Inside {
         let mut found = BTreeMap::new();
         let mut add = |name: &OsStr, is_dir: bool, runnable: bool| {
             let name = name.to_string_lossy().into_owned();
-            found.entry(name.clone()).or_insert(Listed { name, is_dir, runnable });
+            found.entry(name.clone()).or_insert(Listed {
+                name,
+                is_dir,
+                runnable,
+            });
         };
         // What is mounted below a directory shows in it, whatever the directory itself holds.
         for target in self.mounts.iter().filter_map(creates) {
-            let Ok(below) = target.strip_prefix(&dir) else { continue };
+            let Ok(below) = target.strip_prefix(&dir) else {
+                continue;
+            };
             let mut parts = below.components();
-            let Some(Component::Normal(name)) = parts.next() else { continue };
+            let Some(Component::Normal(name)) = parts.next() else {
+                continue;
+            };
             // A mount two levels down still needs its parent, which is then a directory.
             add(name, parts.next().is_some() || self.is_dir(target), false);
         }
@@ -179,7 +219,9 @@ impl Inside {
                 for (name, node) in level.list().unwrap_or_default() {
                     match &node.kind {
                         NodeKind::Dir => add(&name, true, false),
-                        NodeKind::Symlink { target } => add(&name, self.is_dir(&walked.join(target)), false),
+                        NodeKind::Symlink { target } => {
+                            add(&name, self.is_dir(&walked.join(target)), false)
+                        }
                         NodeKind::File { .. } => add(&name, false, node.mode & 0o111 != 0),
                         _ => add(&name, false, false),
                     }
@@ -188,11 +230,19 @@ impl Inside {
             Place::Host(host) => {
                 for entry in fs::read_dir(&host).into_iter().flatten().flatten() {
                     // Following a link says what the name leads to, which is what matters here.
-                    let Ok(meta) = fs::metadata(entry.path()).or_else(|_| entry.metadata()) else { continue };
-                    add(&entry.file_name(), meta.is_dir(), meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+                    let Ok(meta) = fs::metadata(entry.path()).or_else(|_| entry.metadata()) else {
+                        continue;
+                    };
+                    add(
+                        &entry.file_name(),
+                        meta.is_dir(),
+                        meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+                    );
                 }
             }
-            Place::Devices => DEVICES.iter().for_each(|name| add(OsStr::new(name), false, false)),
+            Place::Devices => DEVICES
+                .iter()
+                .for_each(|name| add(OsStr::new(name), false, false)),
             Place::Bare | Place::Nothing => {}
         }
         found.into_values().collect()
@@ -207,7 +257,22 @@ pub(crate) mod tests {
     use std::os::unix::fs::symlink;
 
     fn names(listed: &[Listed]) -> Vec<String> {
-        listed.iter().map(|entry| format!("{}{}", entry.name, if entry.is_dir { "/" } else if entry.runnable { "*" } else { "" })).collect()
+        listed
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}{}",
+                    entry.name,
+                    if entry.is_dir {
+                        "/"
+                    } else if entry.runnable {
+                        "*"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect()
     }
 
     /// A jail whose root is the fixture's real directory, with a private home, a system
@@ -216,26 +281,66 @@ pub(crate) mod tests {
         let outside = fixture.dir.path().to_path_buf();
         put(&outside.join("home/.profile"), "");
         put(&outside.join("system/bin/tool"), "#!/bin/sh\n");
-        fs::set_permissions(outside.join("system/bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            outside.join("system/bin/tool"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         put(&outside.join("system/share/doc.txt"), "");
         let root = fixture.real();
         let mounts = vec![
-            Mount::Bind { source: outside.join("system"), target: "/usr".into(), writable: false },
-            Mount::Symlink { target: "/bin".into(), points_to: "usr/bin".into() },
+            Mount::Bind {
+                source: outside.join("system"),
+                target: "/usr".into(),
+                writable: false,
+            },
+            Mount::Symlink {
+                target: "/bin".into(),
+                points_to: "usr/bin".into(),
+            },
             Mount::Proc,
             Mount::Dev { shm_mb: 1 },
-            Mount::Tmpfs { target: "/run".into(), size_mb: 1, mode: 0o755 },
-            Mount::Bind { source: outside.join("home"), target: "/home/me".into(), writable: true },
-            Mount::Overlay { target: "/home/me/project".into(), base: root.clone(), lower_dir: PathBuf::new(), lower_names: Vec::new(), squash: None, scratch: PathBuf::new() },
-            Mount::Mask { target: "/home/me/project/secrets".into() },
+            Mount::Tmpfs {
+                target: "/run".into(),
+                size_mb: 1,
+                mode: 0o755,
+            },
+            Mount::Bind {
+                source: outside.join("home"),
+                target: "/home/me".into(),
+                writable: true,
+            },
+            Mount::Overlay {
+                target: "/home/me/project".into(),
+                base: root.clone(),
+                lower_dir: PathBuf::new(),
+                lower_names: Vec::new(),
+                squash: None,
+                scratch: PathBuf::new(),
+            },
+            Mount::Mask {
+                target: "/home/me/project/secrets".into(),
+            },
         ];
         // The jail shows the root at another path than the host has it, to tell the two apart.
-        (Inside { root: "/home/me/project".into(), view: fixture.view, mounts }, fixture.dir)
+        (
+            Inside {
+                root: "/home/me/project".into(),
+                view: fixture.view,
+                mounts,
+            },
+            fixture.dir,
+        )
     }
 
     #[test]
     fn the_root_shows_the_transaction_and_not_the_real_directory() {
-        let mut fixture = Fixture::new(&[("kept.txt", "k"), ("gone.txt", "g"), ("src/old.rs", ""), ("secrets/key", "s")]);
+        let mut fixture = Fixture::new(&[
+            ("kept.txt", "k"),
+            ("gone.txt", "g"),
+            ("src/old.rs", ""),
+            ("secrets/key", "s"),
+        ]);
         fixture.layer(1, |layer| {
             put(&layer.join("new.txt"), "n");
             put(&layer.join("src/new.rs"), "");
@@ -244,12 +349,30 @@ pub(crate) mod tests {
             whiteout(&layer.join("gone.txt"));
         });
         let (inside, _kept) = jail(fixture);
-        assert_eq!(names(&inside.list(Path::new("/home/me/project"))), ["kept.txt", "new.txt", "run.sh*", "secrets/", "src/"]);
-        assert_eq!(names(&inside.list(Path::new("/home/me/project/src"))), ["new.rs", "old.rs"]);
-        assert_eq!(names(&inside.list(Path::new("/home/me/project/src/../src/."))), ["new.rs", "old.rs"]);
-        assert!(inside.list(Path::new("/home/me/project/secrets")).is_empty(), "a masked directory is empty");
-        assert!(inside.list(Path::new("/home/me/project/kept.txt")).is_empty());
-        assert!(inside.list(Path::new("/home/me/project/nowhere")).is_empty());
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me/project"))),
+            ["kept.txt", "new.txt", "run.sh*", "secrets/", "src/"]
+        );
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me/project/src"))),
+            ["new.rs", "old.rs"]
+        );
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me/project/src/../src/."))),
+            ["new.rs", "old.rs"]
+        );
+        assert!(
+            inside
+                .list(Path::new("/home/me/project/secrets"))
+                .is_empty(),
+            "a masked directory is empty"
+        );
+        assert!(inside
+            .list(Path::new("/home/me/project/kept.txt"))
+            .is_empty());
+        assert!(inside
+            .list(Path::new("/home/me/project/nowhere"))
+            .is_empty());
         assert!(inside.is_dir(Path::new("/home/me/project/src")));
         assert!(!inside.is_dir(Path::new("/home/me/project/gone.txt")));
         assert!(!inside.is_dir(Path::new("/home/me/project/new.txt")));
@@ -258,15 +381,33 @@ pub(crate) mod tests {
     #[test]
     fn outside_the_root_only_what_is_mounted_exists() {
         let (inside, _kept) = jail(Fixture::new(&[("a.txt", "a")]));
-        assert_eq!(names(&inside.list(Path::new("/"))), ["bin/", "dev/", "home/", "proc/", "run/", "usr/"]);
+        assert_eq!(
+            names(&inside.list(Path::new("/"))),
+            ["bin/", "dev/", "home/", "proc/", "run/", "usr/"]
+        );
         assert_eq!(names(&inside.list(Path::new("/home"))), ["me/"]);
-        assert_eq!(names(&inside.list(Path::new("/home/me"))), [".profile", "project/"]);
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me"))),
+            [".profile", "project/"]
+        );
         assert_eq!(names(&inside.list(Path::new("/usr"))), ["bin/", "share/"]);
-        assert_eq!(names(&inside.list(Path::new("/bin"))), ["tool*"], "a link at the top level leads into the system directory");
+        assert_eq!(
+            names(&inside.list(Path::new("/bin"))),
+            ["tool*"],
+            "a link at the top level leads into the system directory"
+        );
         assert_eq!(names(&inside.list(Path::new("/dev"))), DEVICES);
         assert!(inside.list(Path::new("/run")).is_empty());
-        assert!(inside.list(Path::new("/etc")).is_empty(), "the host has it, the jail does not");
-        assert!(inside.is_dir(Path::new("/")) && inside.is_dir(Path::new("/home")) && inside.is_dir(Path::new("/run")) && inside.is_dir(Path::new("/bin")));
+        assert!(
+            inside.list(Path::new("/etc")).is_empty(),
+            "the host has it, the jail does not"
+        );
+        assert!(
+            inside.is_dir(Path::new("/"))
+                && inside.is_dir(Path::new("/home"))
+                && inside.is_dir(Path::new("/run"))
+                && inside.is_dir(Path::new("/bin"))
+        );
         assert!(!inside.is_dir(Path::new("/etc")));
     }
 
@@ -280,11 +421,22 @@ pub(crate) mod tests {
             symlink("/etc", layer.join("host-etc")).unwrap();
         });
         let (inside, _kept) = jail(fixture);
-        assert_eq!(names(&inside.list(Path::new("/home/me/project"))), ["data/", "docs/", "host-etc", "latest/", "loop"]);
-        assert_eq!(names(&inside.list(Path::new("/home/me/project/latest"))), ["one.csv"]);
-        assert_eq!(names(&inside.list(Path::new("/home/me/project/docs"))), ["doc.txt"]);
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me/project"))),
+            ["data/", "docs/", "host-etc", "latest/", "loop"]
+        );
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me/project/latest"))),
+            ["one.csv"]
+        );
+        assert_eq!(
+            names(&inside.list(Path::new("/home/me/project/docs"))),
+            ["doc.txt"]
+        );
         assert!(inside.list(Path::new("/home/me/project/loop")).is_empty());
-        assert!(inside.list(Path::new("/home/me/project/host-etc")).is_empty());
+        assert!(inside
+            .list(Path::new("/home/me/project/host-etc"))
+            .is_empty());
     }
 
     #[test]

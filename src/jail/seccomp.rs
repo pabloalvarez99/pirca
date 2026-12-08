@@ -72,7 +72,12 @@ pub struct Group {
 }
 
 const fn deny(name: &'static str, x86_64: u32, aarch64: u32, errno: i32) -> Denied {
-    Denied { name, x86_64, aarch64, errno }
+    Denied {
+        name,
+        x86_64,
+        aarch64,
+        errno,
+    }
 }
 
 /// Every call the jail refuses outright. This table is the single list: the filter is
@@ -94,7 +99,10 @@ pub const REFUSED: &[Group] = &[
             deny("mount_setattr", 442, 442, EPERM),
         ],
     },
-    Group { what: "joining another namespace", calls: &[deny("setns", 308, 268, EPERM)] },
+    Group {
+        what: "joining another namespace",
+        calls: &[deny("setns", 308, 268, EPERM)],
+    },
     Group {
         what: "loading code into the kernel",
         calls: &[
@@ -108,10 +116,21 @@ pub const REFUSED: &[Group] = &[
     },
     Group {
         what: "interfaces with a history of escalation",
-        calls: &[deny("perf_event_open", 298, 241, EPERM), deny("userfaultfd", 323, 282, EPERM), deny("open_by_handle_at", 304, 265, EPERM)],
+        calls: &[
+            deny("perf_event_open", 298, 241, EPERM),
+            deny("userfaultfd", 323, 282, EPERM),
+            deny("open_by_handle_at", 304, 265, EPERM),
+        ],
     },
     // The kernel keyring is not fully separated by namespaces.
-    Group { what: "the kernel keyring", calls: &[deny("add_key", 248, 217, EPERM), deny("request_key", 249, 218, EPERM), deny("keyctl", 250, 219, EPERM)] },
+    Group {
+        what: "the kernel keyring",
+        calls: &[
+            deny("add_key", 248, 217, EPERM),
+            deny("request_key", 249, 218, EPERM),
+            deny("keyctl", 250, 219, EPERM),
+        ],
+    },
     Group {
         what: "the state of the whole machine",
         calls: &[
@@ -128,14 +147,22 @@ pub const REFUSED: &[Group] = &[
     },
     // Where the machine does not restrict it, anyone may read the kernel's log, and it names
     // processes and devices that are not in the jail.
-    Group { what: "the kernel's log", calls: &[deny("syslog", 103, 116, EPERM)] },
+    Group {
+        what: "the kernel's log",
+        calls: &[deny("syslog", 103, 116, EPERM)],
+    },
     // These answer as if they did not exist. clone3 takes its flags through a pointer, which
     // a filter cannot read. Answering "no such call" makes libc fall back to clone, whose
     // flags are inspected below. io_uring performs I/O that never passes through this filter.
     // Runtimes that use it fall back to ordinary calls when it is missing.
     Group {
         what: "calls a filter cannot see into",
-        calls: &[deny("clone3", 435, 435, ENOSYS), deny("io_uring_setup", 425, 425, ENOSYS), deny("io_uring_enter", 426, 426, ENOSYS), deny("io_uring_register", 427, 427, ENOSYS)],
+        calls: &[
+            deny("clone3", 435, 435, ENOSYS),
+            deny("io_uring_setup", 425, 425, ENOSYS),
+            deny("io_uring_enter", 426, 426, ENOSYS),
+            deny("io_uring_register", 427, 427, ENOSYS),
+        ],
     },
 ];
 
@@ -222,7 +249,11 @@ mod tests {
         fn new(nr: u32, args: &[u64]) -> Call {
             let mut all = [0u64; 6];
             all[..args.len()].copy_from_slice(args);
-            Call { nr, arch: THIS_ARCH, args: all }
+            Call {
+                nr,
+                arch: THIS_ARCH,
+                args: all,
+            }
         }
 
         fn word(&self, offset: u32) -> u32 {
@@ -260,7 +291,11 @@ mod tests {
                 JUMP_IF_AT_LEAST => accumulator >= instruction.k,
                 other => panic!("the filter used opcode {other:#x}"),
             };
-            pc += if taken { instruction.jt } else { instruction.jf } as usize;
+            pc += if taken {
+                instruction.jt
+            } else {
+                instruction.jf
+            } as usize;
         }
     }
 
@@ -278,7 +313,12 @@ mod tests {
     #[test]
     fn every_denied_call_gets_its_errno() {
         for call in denied() {
-            assert_eq!(verdict(Call::new(call.number(), &[])), errno(call.errno), "{}", call.name);
+            assert_eq!(
+                verdict(Call::new(call.number(), &[])),
+                errno(call.errno),
+                "{}",
+                call.name
+            );
         }
     }
 
@@ -287,18 +327,43 @@ mod tests {
         const SIGCHLD: u64 = 17;
         const CLONE_NEWNS: u64 = 0x0002_0000;
         for call in [CLONE, UNSHARE] {
-            assert_eq!(verdict(Call::new(call, &[CLONE_NEWUSER as u64])), errno(EPERM));
-            assert_eq!(verdict(Call::new(call, &[CLONE_NEWUSER as u64 | CLONE_NEWNS | SIGCHLD])), errno(EPERM));
+            assert_eq!(
+                verdict(Call::new(call, &[CLONE_NEWUSER as u64])),
+                errno(EPERM)
+            );
+            assert_eq!(
+                verdict(Call::new(
+                    call,
+                    &[CLONE_NEWUSER as u64 | CLONE_NEWNS | SIGCHLD]
+                )),
+                errno(EPERM)
+            );
             assert_eq!(verdict(Call::new(call, &[SIGCHLD])), ALLOW);
-            assert_eq!(verdict(Call::new(call, &[CLONE_NEWNS])), ALLOW, "the kernel refuses this one itself, for lack of capabilities");
+            assert_eq!(
+                verdict(Call::new(call, &[CLONE_NEWNS])),
+                ALLOW,
+                "the kernel refuses this one itself, for lack of capabilities"
+            );
         }
     }
 
     #[test]
     fn typing_into_the_terminal_is_refused_even_with_high_bits_set() {
-        assert_eq!(verdict(Call::new(IOCTL, &[0, TIOCSTI as u64])), errno(EPERM));
-        assert_eq!(verdict(Call::new(IOCTL, &[0, TIOCLINUX as u64])), errno(EPERM));
-        assert_eq!(verdict(Call::new(IOCTL, &[0, 0xdead_0000_0000_0000 | TIOCSTI as u64])), errno(EPERM));
+        assert_eq!(
+            verdict(Call::new(IOCTL, &[0, TIOCSTI as u64])),
+            errno(EPERM)
+        );
+        assert_eq!(
+            verdict(Call::new(IOCTL, &[0, TIOCLINUX as u64])),
+            errno(EPERM)
+        );
+        assert_eq!(
+            verdict(Call::new(
+                IOCTL,
+                &[0, 0xdead_0000_0000_0000 | TIOCSTI as u64]
+            )),
+            errno(EPERM)
+        );
         const TIOCGWINSZ: u64 = 0x5413;
         assert_eq!(verdict(Call::new(IOCTL, &[0, TIOCGWINSZ])), ALLOW);
     }
@@ -308,7 +373,13 @@ mod tests {
         // The clone and ioctl blocks overwrite the accumulator. A call that falls through them
         // must still be compared by number, and one that matches nothing must be allowed.
         let highest = denied().map(Denied::number).max().unwrap();
-        assert_eq!(verdict(Call::new(highest + 1, &[CLONE_NEWUSER as u64, TIOCSTI as u64])), ALLOW);
+        assert_eq!(
+            verdict(Call::new(
+                highest + 1,
+                &[CLONE_NEWUSER as u64, TIOCSTI as u64]
+            )),
+            ALLOW
+        );
         assert_eq!(verdict(Call::new(IOCTL, &[CLONE_NEWUSER as u64, 0])), ALLOW);
     }
 
@@ -329,18 +400,27 @@ mod tests {
     fn every_jump_lands_inside_the_program_and_the_program_fits() {
         let program = filter();
         for (index, instruction) in program.iter().enumerate() {
-            if matches!(instruction.code, JUMP_IF_EQUAL | JUMP_IF_ANY_BIT | JUMP_IF_AT_LEAST) {
+            if matches!(
+                instruction.code,
+                JUMP_IF_EQUAL | JUMP_IF_ANY_BIT | JUMP_IF_AT_LEAST
+            ) {
                 assert!(index + 1 + (instruction.jt as usize) < program.len());
                 assert!(index + 1 + (instruction.jf as usize) < program.len());
             }
         }
         assert_eq!(program.last().unwrap().code, RETURN);
-        assert!(program.len() <= 4096, "the kernel accepts at most 4096 instructions");
+        assert!(
+            program.len() <= 4096,
+            "the kernel accepts at most 4096 instructions"
+        );
     }
 
     #[test]
     fn no_call_is_listed_twice() {
-        let mut numbers: Vec<u32> = denied().map(Denied::number).chain([CLONE, UNSHARE, IOCTL]).collect();
+        let mut numbers: Vec<u32> = denied()
+            .map(Denied::number)
+            .chain([CLONE, UNSHARE, IOCTL])
+            .collect();
         numbers.sort_unstable();
         let before = numbers.len();
         numbers.dedup();

@@ -51,13 +51,18 @@ pub struct Host;
 
 impl Machine for Host {
     fn now_ms(&mut self) -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64)
     }
 
     /// A machine whose load cannot be read is taken to have none. The slots still bound
     /// how many lanes run.
     fn load(&mut self) -> f64 {
-        fs::read_to_string("/proc/loadavg").ok().and_then(|text| text.split_whitespace().next()?.parse().ok()).unwrap_or(0.0)
+        fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|text| text.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0.0)
     }
 
     fn pause(&mut self, time: Duration) {
@@ -93,16 +98,34 @@ impl Wait {
     /// The fields that say this wait in a JSON object. A lane tells its supervisor with them.
     pub fn to_fields(self) -> Vec<(&'static str, Json)> {
         match self {
-            Wait::Slots { slots } => vec![("wait", "slots".into()), ("slots", Json::from(slots as u64))],
-            Wait::Load { load, counted, limit } => vec![("wait", "load".into()), ("load", Json::Num(load)), ("counted", Json::Num(counted)), ("limit", Json::Num(limit))],
+            Wait::Slots { slots } => vec![
+                ("wait", "slots".into()),
+                ("slots", Json::from(slots as u64)),
+            ],
+            Wait::Load {
+                load,
+                counted,
+                limit,
+            } => vec![
+                ("wait", "load".into()),
+                ("load", Json::Num(load)),
+                ("counted", Json::Num(counted)),
+                ("limit", Json::Num(limit)),
+            ],
         }
     }
 
     pub fn from_fields(object: &Json) -> Option<Wait> {
         let number = |name: &str| object.get(name).and_then(Json::as_f64);
         match object.get("wait")?.as_str()? {
-            "slots" => Some(Wait::Slots { slots: object.get("slots")?.as_u64()? as usize }),
-            "load" => Some(Wait::Load { load: number("load")?, counted: number("counted")?, limit: number("limit")? }),
+            "slots" => Some(Wait::Slots {
+                slots: object.get("slots")?.as_u64()? as usize,
+            }),
+            "load" => Some(Wait::Load {
+                load: number("load")?,
+                counted: number("counted")?,
+                limit: number("limit")?,
+            }),
             _ => None,
         }
     }
@@ -124,12 +147,23 @@ const SEEN_AFTER_MS: u64 = 180_000;
 /// add for certain. A lane that mostly waits adds less, and for a minute or two the load is
 /// then counted higher than it is.
 pub fn unseen(admitted_ms: &[u64], now_ms: u64) -> f64 {
-    admitted_ms.iter().map(|admitted| now_ms.saturating_sub(*admitted)).filter(|age| *age < SEEN_AFTER_MS).map(|age| (-(age as f64) / AVERAGE_MS).exp()).sum()
+    admitted_ms
+        .iter()
+        .map(|admitted| now_ms.saturating_sub(*admitted))
+        .filter(|age| *age < SEEN_AFTER_MS)
+        .map(|age| (-(age as f64) / AVERAGE_MS).exp())
+        .sum()
 }
 
 /// Waits for a slot and takes it. `waits` hears why the lane has to wait, once per reason.
 /// `doing` is written into the slot file, for whoever looks at it.
-pub fn admit(dir: &Path, limits: &Limits, doing: &str, machine: &mut dyn Machine, mut waits: impl FnMut(&Wait)) -> Result<Slot> {
+pub fn admit(
+    dir: &Path,
+    limits: &Limits,
+    doing: &str,
+    machine: &mut dyn Machine,
+    mut waits: impl FnMut(&Wait),
+) -> Result<Slot> {
     let mut told: Option<Wait> = None;
     loop {
         match try_admit(dir, limits, doing, machine)? {
@@ -146,7 +180,12 @@ pub fn admit(dir: &Path, limits: &Limits, doing: &str, machine: &mut dyn Machine
 }
 
 /// Takes a slot if one may be taken now, and says why not otherwise.
-pub fn try_admit(dir: &Path, limits: &Limits, doing: &str, machine: &mut dyn Machine) -> Result<std::result::Result<Slot, Wait>> {
+pub fn try_admit(
+    dir: &Path,
+    limits: &Limits,
+    doing: &str,
+    machine: &mut dyn Machine,
+) -> Result<std::result::Result<Slot, Wait>> {
     fs::create_dir_all(dir).context(|| format!("creating {}", dir.display()))?;
     // One admission is decided at a time, so that each sees the lane admitted before it.
     let gate = open(&dir.join("gate"))?;
@@ -160,7 +199,11 @@ pub fn try_admit(dir: &Path, limits: &Limits, doing: &str, machine: &mut dyn Mac
         let load = machine.load();
         let counted = load + unseen(&admissions(dir, slots), now_ms);
         if counted >= limit {
-            return Ok(Err(Wait::Load { load, counted, limit }));
+            return Ok(Err(Wait::Load {
+                load,
+                counted,
+                limit,
+            }));
         }
     }
     for number in 1..slots {
@@ -172,7 +215,13 @@ pub fn try_admit(dir: &Path, limits: &Limits, doing: &str, machine: &mut dyn Mac
 }
 
 fn open(path: &Path) -> Result<File> {
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).context(|| format!("opening {}", path.display()))
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .context(|| format!("opening {}", path.display()))
 }
 
 /// Locks slot `number` if nobody holds it, and writes down who has it now and since when.
@@ -182,10 +231,20 @@ fn take(dir: &Path, number: usize, now_ms: u64, doing: &str) -> Result<Option<Sl
     if !sys::lock_file(&file, true, false).context(|| format!("locking {}", path.display()))? {
         return Ok(None);
     }
-    let note = Json::object([("pid", Json::from(std::process::id() as u64)), ("since", now_ms.into()), ("doing", doing.into())]);
-    let written = file.set_len(0).and_then(|()| file.seek(SeekFrom::Start(0))).and_then(|_| file.write_all(note.to_string().as_bytes()));
+    let note = Json::object([
+        ("pid", Json::from(std::process::id() as u64)),
+        ("since", now_ms.into()),
+        ("doing", doing.into()),
+    ]);
+    let written = file
+        .set_len(0)
+        .and_then(|()| file.seek(SeekFrom::Start(0)))
+        .and_then(|_| file.write_all(note.to_string().as_bytes()));
     written.context(|| format!("writing {}", path.display()))?;
-    Ok(Some(Slot { number, _held: file }))
+    Ok(Some(Slot {
+        number,
+        _held: file,
+    }))
 }
 
 /// When the lane of each slot was admitted, for the slots that say. A slot nobody holds
@@ -194,7 +253,10 @@ fn admissions(dir: &Path, slots: usize) -> Vec<u64> {
     (0..slots)
         .filter_map(|number| {
             let mut note = String::new();
-            File::open(dir.join(number.to_string())).ok()?.read_to_string(&mut note).ok()?;
+            File::open(dir.join(number.to_string()))
+                .ok()?
+                .read_to_string(&mut note)
+                .ok()?;
             Json::parse(&note).ok()?.get("since")?.as_u64()
         })
         .collect()
@@ -216,7 +278,12 @@ mod tests {
 
     impl Scripted {
         fn with_load(load: f64) -> Scripted {
-            Scripted { now_ms: 1_000_000, load, paused: 0, settle: |load| load }
+            Scripted {
+                now_ms: 1_000_000,
+                load,
+                paused: 0,
+                settle: |load| load,
+            }
         }
     }
 
@@ -236,7 +303,10 @@ mod tests {
         }
     }
 
-    const NO_GATE: Limits = Limits { slots: 3, max_load: None };
+    const NO_GATE: Limits = Limits {
+        slots: 3,
+        max_load: None,
+    };
 
     fn number(admitted: Result<std::result::Result<Slot, Wait>>) -> usize {
         admitted.unwrap().unwrap().number
@@ -246,13 +316,27 @@ mod tests {
     fn slots_are_given_in_order_until_none_is_left_and_come_back_when_their_lane_ends() {
         let dir = TempDir::new("slots");
         let mut machine = Scripted::with_load(0.0);
-        let first = try_admit(dir.path(), &NO_GATE, "a", &mut machine).unwrap().unwrap();
-        let second = try_admit(dir.path(), &NO_GATE, "b", &mut machine).unwrap().unwrap();
-        let third = try_admit(dir.path(), &NO_GATE, "c", &mut machine).unwrap().unwrap();
+        let first = try_admit(dir.path(), &NO_GATE, "a", &mut machine)
+            .unwrap()
+            .unwrap();
+        let second = try_admit(dir.path(), &NO_GATE, "b", &mut machine)
+            .unwrap()
+            .unwrap();
+        let third = try_admit(dir.path(), &NO_GATE, "c", &mut machine)
+            .unwrap()
+            .unwrap();
         assert_eq!([first.number, second.number, third.number], [0, 1, 2]);
-        assert_eq!(try_admit(dir.path(), &NO_GATE, "d", &mut machine).unwrap().unwrap_err(), Wait::Slots { slots: 3 });
+        assert_eq!(
+            try_admit(dir.path(), &NO_GATE, "d", &mut machine)
+                .unwrap()
+                .unwrap_err(),
+            Wait::Slots { slots: 3 }
+        );
         drop(second);
-        assert_eq!(number(try_admit(dir.path(), &NO_GATE, "d", &mut machine)), 1);
+        assert_eq!(
+            number(try_admit(dir.path(), &NO_GATE, "d", &mut machine)),
+            1
+        );
         // The slot file says who holds it.
         let note = Json::parse(&fs::read_to_string(dir.path().join("1")).unwrap()).unwrap();
         assert_eq!(note.get("doing").and_then(Json::as_str), Some("d"));
@@ -262,12 +346,26 @@ mod tests {
     #[test]
     fn one_lane_runs_whatever_the_load_and_the_rest_wait_for_it_to_fall() {
         let dir = TempDir::new("gate");
-        let limits = Limits { slots: 4, max_load: Some(8.0) };
+        let limits = Limits {
+            slots: 4,
+            max_load: Some(8.0),
+        };
         let mut machine = Scripted::with_load(50.0);
-        let first = try_admit(dir.path(), &limits, "a", &mut machine).unwrap().unwrap();
+        let first = try_admit(dir.path(), &limits, "a", &mut machine)
+            .unwrap()
+            .unwrap();
         assert_eq!(first.number, 0);
-        let waits = try_admit(dir.path(), &limits, "b", &mut machine).unwrap().unwrap_err();
-        assert_eq!(waits, Wait::Load { load: 50.0, counted: 51.0, limit: 8.0 });
+        let waits = try_admit(dir.path(), &limits, "b", &mut machine)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            waits,
+            Wait::Load {
+                load: 50.0,
+                counted: 51.0,
+                limit: 8.0
+            }
+        );
         // Slot 0 comes free, and the next lane gets it without a look at the load.
         drop(first);
         assert_eq!(number(try_admit(dir.path(), &limits, "b", &mut machine)), 0);
@@ -289,9 +387,14 @@ mod tests {
     fn lanes_that_wait_for_the_same_reading_do_not_all_start_on_it() {
         let dir = TempDir::new("herd");
         // The load is 2 under the limit. Four lanes are waiting behind slot 0.
-        let limits = Limits { slots: 8, max_load: Some(6.0) };
+        let limits = Limits {
+            slots: 8,
+            max_load: Some(6.0),
+        };
         let mut machine = Scripted::with_load(4.0);
-        let _zero = try_admit(dir.path(), &limits, "first", &mut machine).unwrap().unwrap();
+        let _zero = try_admit(dir.path(), &limits, "first", &mut machine)
+            .unwrap()
+            .unwrap();
         let mut held = Vec::new();
         let mut refused = 0;
         for lane in 0..4 {
@@ -309,41 +412,90 @@ mod tests {
         // A minute later the average holds most of both, and there is room for one more.
         machine.now_ms += 60_000;
         machine.load = 4.5;
-        assert_eq!(number(try_admit(dir.path(), &limits, "later", &mut machine)), 2);
-        assert!(try_admit(dir.path(), &limits, "last", &mut machine).unwrap().is_err());
+        assert_eq!(
+            number(try_admit(dir.path(), &limits, "later", &mut machine)),
+            2
+        );
+        assert!(try_admit(dir.path(), &limits, "last", &mut machine)
+            .unwrap()
+            .is_err());
     }
 
     #[test]
     fn a_waiting_lane_says_why_once_and_starts_when_it_may() {
         let dir = TempDir::new("wait");
-        let limits = Limits { slots: 2, max_load: Some(8.0) };
+        let limits = Limits {
+            slots: 2,
+            max_load: Some(8.0),
+        };
         let mut machine = Scripted::with_load(20.0);
         machine.settle = |load| load - 5.0;
-        let _zero = try_admit(dir.path(), &limits, "first", &mut machine).unwrap().unwrap();
+        let _zero = try_admit(dir.path(), &limits, "first", &mut machine)
+            .unwrap()
+            .unwrap();
         let mut heard = Vec::new();
-        let slot = admit(dir.path(), &limits, "second", &mut machine, |wait| heard.push(*wait)).unwrap();
+        let slot = admit(dir.path(), &limits, "second", &mut machine, |wait| {
+            heard.push(*wait)
+        })
+        .unwrap();
         assert_eq!(slot.number, 1);
         // 20 and one lane just started make 21. It fell by 5 with every look, and the lane
         // that holds slot 0 counted for a little less each time, until the sum was under 8.
-        assert_eq!(heard, [Wait::Load { load: 20.0, counted: 21.0, limit: 8.0 }]);
+        assert_eq!(
+            heard,
+            [Wait::Load {
+                load: 20.0,
+                counted: 21.0,
+                limit: 8.0
+            }]
+        );
         assert_eq!((machine.paused, machine.load), (3, 5.0));
     }
 
     #[test]
     fn a_wait_reads_back_as_it_was_written() {
-        for wait in [Wait::Slots { slots: 16 }, Wait::Load { load: 76.72, counted: 77.5, limit: 16.0 }, Wait::Load { load: 0.0, counted: 0.25, limit: 0.0 }] {
+        for wait in [
+            Wait::Slots { slots: 16 },
+            Wait::Load {
+                load: 76.72,
+                counted: 77.5,
+                limit: 16.0,
+            },
+            Wait::Load {
+                load: 0.0,
+                counted: 0.25,
+                limit: 0.0,
+            },
+        ] {
             let written = Json::object(wait.to_fields()).to_string();
-            assert_eq!(Wait::from_fields(&Json::parse(&written).unwrap()), Some(wait), "{written}");
+            assert_eq!(
+                Wait::from_fields(&Json::parse(&written).unwrap()),
+                Some(wait),
+                "{written}"
+            );
         }
-        assert_eq!(Wait::from_fields(&Json::parse(r#"{"wait":"weather"}"#).unwrap()), None);
+        assert_eq!(
+            Wait::from_fields(&Json::parse(r#"{"wait":"weather"}"#).unwrap()),
+            None
+        );
     }
 
     #[test]
     fn a_machine_with_one_slot_runs_one_lane() {
         let dir = TempDir::new("one");
-        let limits = Limits { slots: 1, max_load: None };
+        let limits = Limits {
+            slots: 1,
+            max_load: None,
+        };
         let mut machine = Scripted::with_load(0.0);
-        let _only = try_admit(dir.path(), &limits, "a", &mut machine).unwrap().unwrap();
-        assert_eq!(try_admit(dir.path(), &limits, "b", &mut machine).unwrap().unwrap_err(), Wait::Slots { slots: 1 });
+        let _only = try_admit(dir.path(), &limits, "a", &mut machine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            try_admit(dir.path(), &limits, "b", &mut machine)
+                .unwrap()
+                .unwrap_err(),
+            Wait::Slots { slots: 1 }
+        );
     }
 }

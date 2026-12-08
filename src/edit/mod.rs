@@ -90,16 +90,28 @@ struct Line {
 }
 
 fn common_prefix<'a>(mut texts: impl Iterator<Item = &'a str>) -> &'a str {
-    let Some(mut prefix) = texts.next() else { return "" };
+    let Some(mut prefix) = texts.next() else {
+        return "";
+    };
     for text in texts {
-        let same = prefix.char_indices().zip(text.chars()).find(|((_, a), b)| a != b).map_or(prefix.len().min(text.len()), |((index, _), _)| index);
+        let same = prefix
+            .char_indices()
+            .zip(text.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(prefix.len().min(text.len()), |((index, _), _)| index);
         prefix = &prefix[..same];
     }
     prefix
 }
 
 impl Line {
-    fn key(&mut self, key: Key, history: &mut History, killed: &mut String, assist: &mut dyn Assist) -> Effect {
+    fn key(
+        &mut self,
+        key: Key,
+        history: &mut History,
+        killed: &mut String,
+        assist: &mut dyn Assist,
+    ) -> Effect {
         if self.search.is_some() {
             return self.search_key(key, history, killed, assist);
         }
@@ -114,9 +126,21 @@ impl Line {
                 buffer.insert("\n");
             }
             Key::Tab => return self.complete(assist),
-            Key::Backspace => return if buffer.delete_back() { Effect::Redraw } else { Effect::Nothing },
+            Key::Backspace => {
+                return if buffer.delete_back() {
+                    Effect::Redraw
+                } else {
+                    Effect::Nothing
+                }
+            }
             Key::Ctrl('d') if buffer.is_empty() => return Effect::End,
-            Key::Delete | Key::Ctrl('d') => return if buffer.delete_forward() { Effect::Redraw } else { Effect::Nothing },
+            Key::Delete | Key::Ctrl('d') => {
+                return if buffer.delete_forward() {
+                    Effect::Redraw
+                } else {
+                    Effect::Nothing
+                }
+            }
             Key::Left | Key::Ctrl('b') => buffer.left(),
             Key::Right | Key::Ctrl('f') => buffer.right(),
             Key::Home | Key::Ctrl('a') => buffer.home(),
@@ -147,13 +171,25 @@ impl Line {
             Key::Ctrl('y') => buffer.insert(killed),
             Key::Ctrl('l') => return Effect::Clear,
             Key::Ctrl('c') => return Effect::Interrupt,
-            Key::Ctrl('r') => self.search = Some(Search { query: String::new(), found: None, before: buffer.clone() }),
+            Key::Ctrl('r') => {
+                self.search = Some(Search {
+                    query: String::new(),
+                    found: None,
+                    before: buffer.clone(),
+                })
+            }
             Key::Ctrl(_) | Key::Alt(_) | Key::Escape | Key::Unknown => return Effect::Nothing,
         }
         Effect::Redraw
     }
 
-    fn search_key(&mut self, key: Key, history: &mut History, killed: &mut String, assist: &mut dyn Assist) -> Effect {
+    fn search_key(
+        &mut self,
+        key: Key,
+        history: &mut History,
+        killed: &mut String,
+        assist: &mut dyn Assist,
+    ) -> Effect {
         let search = self.search.as_mut().expect("a search is going on");
         let newest = |query: &str| history.find(query, history.len()).map(|(index, _)| index);
         match key {
@@ -170,10 +206,12 @@ impl Line {
                 search.found = newest(&search.query);
             }
             // The same key again looks further back.
-            Key::Ctrl('r') => match history.find(&search.query, search.found.unwrap_or(history.len())) {
-                Some((index, _)) => search.found = Some(index),
-                None => return Effect::Bell,
-            },
+            Key::Ctrl('r') => {
+                match history.find(&search.query, search.found.unwrap_or(history.len())) {
+                    Some((index, _)) => search.found = Some(index),
+                    None => return Effect::Bell,
+                }
+            }
             Key::Ctrl('g') | Key::Escape => {
                 self.buffer = self.search.take().expect("a search is going on").before;
                 return Effect::Redraw;
@@ -182,7 +220,9 @@ impl Line {
             other => {
                 let search = self.search.take().expect("a search is going on");
                 self.buffer = match search.found {
-                    Some(index) => Buffer::from(history.find("", index + 1).map_or("", |(_, entry)| entry)),
+                    Some(index) => {
+                        Buffer::from(history.find("", index + 1).map_or("", |(_, entry)| entry))
+                    }
                     None => search.before,
                 };
                 return self.key(other, history, killed, assist);
@@ -192,12 +232,14 @@ impl Line {
     }
 
     fn complete(&mut self, assist: &mut dyn Assist) -> Effect {
-        let Completion { range, candidates } = assist.complete(self.buffer.text(), self.buffer.cursor());
+        let Completion { range, candidates } =
+            assist.complete(self.buffer.text(), self.buffer.cursor());
         match candidates.as_slice() {
             [] => Effect::Bell,
             [only] => {
                 let ending = if only.finished { " " } else { "" };
-                self.buffer.replace(range, &format!("{}{ending}", only.text));
+                self.buffer
+                    .replace(range, &format!("{}{ending}", only.text));
                 Effect::Redraw
             }
             several => {
@@ -207,7 +249,12 @@ impl Line {
                     self.buffer.replace(range, common);
                     Effect::Redraw
                 } else {
-                    Effect::List(several.iter().map(|candidate| candidate.label.clone()).collect())
+                    Effect::List(
+                        several
+                            .iter()
+                            .map(|candidate| candidate.label.clone())
+                            .collect(),
+                    )
                 }
             }
         }
@@ -222,7 +269,11 @@ impl Line {
                     Some(index) => history.find("", index + 1).map_or("", |(_, entry)| entry),
                     None => search.before.text(),
                 };
-                let state = if search.found.is_none() && !search.query.is_empty() { "no match for" } else { "search" };
+                let state = if search.found.is_none() && !search.query.is_empty() {
+                    "no match for"
+                } else {
+                    "search"
+                };
                 (format!("({state} '{}') ", search.query), entry, entry.len())
             }
         }
@@ -239,7 +290,9 @@ fn columns(names: &[String], width: usize) -> String {
     let mut out = String::new();
     for row in 0..rows {
         for column in 0..per_row {
-            let Some(name) = shown.get(column * rows + row) else { continue };
+            let Some(name) = shown.get(column * rows + row) else {
+                continue;
+            };
             out.push_str(name);
             if shown.get((column + 1) * rows + row).is_some() {
                 out.push_str(&" ".repeat(widest - width::of(name)));
@@ -283,17 +336,31 @@ fn send(text: &str) -> io::Result<()> {
 impl Editor {
     /// An editor on the terminal that standard input is.
     pub fn new(history: History) -> io::Result<Editor> {
-        Ok(Editor { history, killed: String::new(), cooked: sys::Termios::read(io::stdin().as_fd())?, decoder: Decoder::default(), ahead: Vec::new() })
+        Ok(Editor {
+            history,
+            killed: String::new(),
+            cooked: sys::Termios::read(io::stdin().as_fd())?,
+            decoder: Decoder::default(),
+            ahead: Vec::new(),
+        })
     }
 
     /// Shows `prompt` and returns what the person typed. Lines of the text after the first
     /// start with `continuation`. `signals` is a signal descriptor: SIGINT gives the line up,
     /// SIGTERM and SIGHUP end the read, and any other signal redraws the line, which is what a
     /// change of the window's size calls for.
-    pub fn read(&mut self, prompt: &str, continuation: &str, assist: &mut dyn Assist, signals: BorrowedFd) -> io::Result<Input> {
+    pub fn read(
+        &mut self,
+        prompt: &str,
+        continuation: &str,
+        assist: &mut dyn Assist,
+        signals: BorrowedFd,
+    ) -> io::Result<Input> {
         let stdin = io::stdin();
         self.cooked.raw().apply(stdin.as_fd())?;
-        let _raw = Raw { cooked: &self.cooked };
+        let _raw = Raw {
+            cooked: &self.cooked,
+        };
         // With this on, the terminal marks pasted text, so that a paste is never run halfway.
         send("\x1b[?2004h")?;
         self.history.rewind();
@@ -302,7 +369,10 @@ impl Editor {
         // column they fill the row exactly, and the row is then cleared. From anywhere else
         // they run over into the next row, where the prompt then starts, and the mark stays
         // behind to show that the output did not end its last line.
-        send(&format!("\x1b[7m%\x1b[0m{}\r\x1b[K", " ".repeat(terminal_width().saturating_sub(1))))?;
+        send(&format!(
+            "\x1b[7m%\x1b[0m{}\r\x1b[K",
+            " ".repeat(terminal_width().saturating_sub(1))
+        ))?;
 
         let mut line = Line::default();
         let mut screen = Screen::default();
@@ -315,8 +385,13 @@ impl Editor {
                 // The frame as it stands when the line is left, with the cursor at its end.
                 let leave = |line: &Line, screen: &mut Screen, history: &History| {
                     let (prompt, text, _) = line.shown(prompt, history);
-                    let frame = screen::frame(&prompt, continuation, text, text.len(), terminal_width());
-                    let below = if frame.ends_on_empty_row() { "" } else { "\r\n" };
+                    let frame =
+                        screen::frame(&prompt, continuation, text, text.len(), terminal_width());
+                    let below = if frame.ends_on_empty_row() {
+                        ""
+                    } else {
+                        "\r\n"
+                    };
                     format!("{}{below}", screen.draw(&frame))
                 };
                 match line.key(key, &mut self.history, &mut self.killed, assist) {
@@ -329,7 +404,11 @@ impl Editor {
                         redraw = true;
                     }
                     Effect::List(names) => {
-                        send(&format!("{}{}", leave(&line, &mut screen, &self.history), columns(&names, terminal_width())))?;
+                        send(&format!(
+                            "{}{}",
+                            leave(&line, &mut screen, &self.history),
+                            columns(&names, terminal_width())
+                        ))?;
                         screen.forget();
                         redraw = true;
                     }
@@ -355,11 +434,20 @@ impl Editor {
             drop(pending);
             if redraw {
                 let (prompt, text, cursor) = line.shown(prompt, &self.history);
-                send(&screen.draw(&screen::frame(&prompt, continuation, text, cursor, terminal_width())))?;
+                send(&screen.draw(&screen::frame(
+                    &prompt,
+                    continuation,
+                    text,
+                    cursor,
+                    terminal_width(),
+                )))?;
                 redraw = false;
             }
 
-            let mut fds = [sys::PollFd::readable(stdin.as_fd().as_raw_fd()), sys::PollFd::readable(signals.as_raw_fd())];
+            let mut fds = [
+                sys::PollFd::readable(stdin.as_fd().as_raw_fd()),
+                sys::PollFd::readable(signals.as_raw_fd()),
+            ];
             // After ESC, a short wait tells the Escape key from the start of a longer sequence.
             sys::poll_fds(&mut fds, if self.decoder.is_waiting() { 50 } else { -1 })?;
             if fds[1].is_ready() {
@@ -380,7 +468,9 @@ impl Editor {
                         send("\r\n")?;
                         return Ok(Input::End);
                     }
-                    Some(count) => bytes[..count].iter().for_each(|byte| self.decoder.feed(*byte, &mut keys)),
+                    Some(count) => bytes[..count]
+                        .iter()
+                        .for_each(|byte| self.decoder.feed(*byte, &mut keys)),
                     None => {}
                 }
             } else if self.decoder.is_waiting() {
@@ -409,8 +499,20 @@ mod tests {
         fn complete(&mut self, text: &str, cursor: usize) -> Completion {
             let start = text[..cursor].rfind(' ').map_or(0, |index| index + 1);
             let word = &text[start..cursor];
-            let candidates = self.0.iter().filter(|name| name.starts_with(word)).map(|name| Candidate { text: name.to_string(), label: name.to_string(), finished: !name.ends_with('/') }).collect();
-            Completion { range: start..cursor, candidates }
+            let candidates = self
+                .0
+                .iter()
+                .filter(|name| name.starts_with(word))
+                .map(|name| Candidate {
+                    text: name.to_string(),
+                    label: name.to_string(),
+                    finished: !name.ends_with('/'),
+                })
+                .collect();
+            Completion {
+                range: start..cursor,
+                candidates,
+            }
         }
     }
 
@@ -425,15 +527,24 @@ mod tests {
         fn new(history: &[&str]) -> Typist {
             let mut kept = History::in_memory();
             history.iter().for_each(|line| kept.add(line));
-            Typist { line: Line::default(), history: kept, killed: String::new(), assist: Words(&["src/", "scripts/", "setup.py", "Makefile"]) }
+            Typist {
+                line: Line::default(),
+                history: kept,
+                killed: String::new(),
+                assist: Words(&["src/", "scripts/", "setup.py", "Makefile"]),
+            }
         }
 
         fn key(&mut self, key: Key) -> Effect {
-            self.line.key(key, &mut self.history, &mut self.killed, &mut self.assist)
+            self.line
+                .key(key, &mut self.history, &mut self.killed, &mut self.assist)
         }
 
         fn keys(&mut self, keys: impl IntoIterator<Item = Key>) -> Effect {
-            keys.into_iter().map(|key| self.key(key)).last().unwrap_or(Effect::Nothing)
+            keys.into_iter()
+                .map(|key| self.key(key))
+                .last()
+                .unwrap_or(Effect::Nothing)
         }
 
         fn typed(&mut self, text: &str) -> Effect {
@@ -454,7 +565,10 @@ mod tests {
         typist.keys([Key::Ctrl('a'), Key::WordRight, Key::Right]);
         assert_eq!(typist.shows(), "echo |hello world");
         typist.key(Key::Ctrl('k'));
-        assert_eq!((typist.shows(), typist.killed.as_str()), ("echo |".to_string(), "hello world"));
+        assert_eq!(
+            (typist.shows(), typist.killed.as_str()),
+            ("echo |".to_string(), "hello world")
+        );
         typist.typed("bye ");
         typist.key(Key::Ctrl('y'));
         assert_eq!(typist.shows(), "echo bye hello world|");
@@ -484,7 +598,10 @@ mod tests {
     #[test]
     fn pasted_text_is_inserted_and_never_run() {
         let mut typist = Typist::new(&[]);
-        assert_eq!(typist.key(Key::Paste("rm -rf build\nmake\n".into())), Effect::Redraw);
+        assert_eq!(
+            typist.key(Key::Paste("rm -rf build\nmake\n".into())),
+            Effect::Redraw
+        );
         assert_eq!(typist.shows(), "rm -rf build\nmake\n|");
     }
 
@@ -507,11 +624,18 @@ mod tests {
         typist.typed("draft");
         typist.key(Key::Ctrl('r'));
         typist.typed("car");
-        assert_eq!(typist.line.shown("$ ", &typist.history).0, "(search 'car') ");
+        assert_eq!(
+            typist.line.shown("$ ", &typist.history).0,
+            "(search 'car') "
+        );
         assert_eq!(typist.shows(), "cargo test --all|");
         typist.key(Key::Ctrl('r'));
         assert_eq!(typist.shows(), "cargo build|");
-        assert_eq!(typist.key(Key::Ctrl('r')), Effect::Bell, "nothing older matches");
+        assert_eq!(
+            typist.key(Key::Ctrl('r')),
+            Effect::Bell,
+            "nothing older matches"
+        );
         // A key that is not part of the search ends it and then acts on what was found.
         typist.key(Key::Ctrl('a'));
         assert_eq!(typist.shows(), "|cargo build");
@@ -521,7 +645,10 @@ mod tests {
         typist.typed("draft");
         typist.key(Key::Ctrl('r'));
         typist.typed("zzz");
-        assert_eq!(typist.line.shown("$ ", &typist.history).0, "(no match for 'zzz') ");
+        assert_eq!(
+            typist.line.shown("$ ", &typist.history).0,
+            "(no match for 'zzz') "
+        );
         typist.key(Key::Escape);
         assert_eq!(typist.shows(), "draft|");
 
@@ -538,14 +665,25 @@ mod tests {
         let mut typist = Typist::new(&[]);
         typist.typed("cat M");
         assert_eq!(typist.key(Key::Tab), Effect::Redraw);
-        assert_eq!(typist.shows(), "cat Makefile |", "a single finished candidate is followed by a space");
+        assert_eq!(
+            typist.shows(),
+            "cat Makefile |",
+            "a single finished candidate is followed by a space"
+        );
         typist.typed("sr");
         typist.key(Key::Tab);
-        assert_eq!(typist.shows(), "cat Makefile src/|", "a directory is not, because the path may go on");
+        assert_eq!(
+            typist.shows(),
+            "cat Makefile src/|",
+            "a directory is not, because the path may go on"
+        );
 
         let mut typist = Typist::new(&[]);
         typist.typed("ls s");
-        assert_eq!(typist.key(Key::Tab), Effect::List(vec!["src/".into(), "scripts/".into(), "setup.py".into()]));
+        assert_eq!(
+            typist.key(Key::Tab),
+            Effect::List(vec!["src/".into(), "scripts/".into(), "setup.py".into()])
+        );
         assert_eq!(typist.shows(), "ls s|");
         typist.typed("c");
         typist.key(Key::Tab);
@@ -567,11 +705,17 @@ mod tests {
 
     #[test]
     fn names_are_listed_in_columns_down_then_across() {
-        let names: Vec<String> = ["a", "bb", "ccc", "d", "ee"].iter().map(|name| name.to_string()).collect();
+        let names: Vec<String> = ["a", "bb", "ccc", "d", "ee"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         assert_eq!(columns(&names, 15), "a    ccc  ee\r\nbb   d\r\n");
         assert_eq!(columns(&names, 12), "a    d\r\nbb   ee\r\nccc\r\n");
         assert_eq!(columns(&names, 4), "a\r\nbb\r\nccc\r\nd\r\nee\r\n");
-        assert_eq!(common_prefix(["src/main.rs", "src/math.rs", "src/ma"].into_iter()), "src/ma");
+        assert_eq!(
+            common_prefix(["src/main.rs", "src/math.rs", "src/ma"].into_iter()),
+            "src/ma"
+        );
         assert_eq!(common_prefix(["ñandú", "ñato"].into_iter()), "ña");
     }
 }

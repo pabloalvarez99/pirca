@@ -56,17 +56,32 @@ impl Terminal {
         // SAFETY: each call takes plain integers or a pointer to a live buffer of the stated size.
         let (master, slave_path) = unsafe {
             let fd = posix_openpt(O_RDWR | O_NOCTTY);
-            assert!(fd >= 0, "posix_openpt failed: {}", std::io::Error::last_os_error());
+            assert!(
+                fd >= 0,
+                "posix_openpt failed: {}",
+                std::io::Error::last_os_error()
+            );
             assert_eq!(grantpt(fd), 0, "grantpt");
             assert_eq!(unlockpt(fd), 0, "unlockpt");
             let mut name = [0 as c_char; 128];
             assert_eq!(ptsname_r(fd, name.as_mut_ptr(), name.len()), 0, "ptsname_r");
             let size = [rows, cols, 0, 0];
             assert_eq!(ioctl(fd, TIOCSWINSZ, size.as_ptr()), 0, "TIOCSWINSZ");
-            (File::from_raw_fd(fd), CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned())
+            (
+                File::from_raw_fd(fd),
+                CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(),
+            )
         };
-        let slave = OpenOptions::new().read(true).write(true).custom_flags(O_NOCTTY).open(&slave_path).unwrap();
-        command.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY)
+            .open(&slave_path)
+            .unwrap();
+        command
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
         // SAFETY: the closure runs in the child between fork and exec, and makes two system
         // calls and nothing else: a new session, and standard input as its terminal.
         unsafe {
@@ -80,7 +95,12 @@ impl Terminal {
         let child = command.spawn().unwrap();
         // The command holds the only copies of the other end now. When it is gone, reads here end.
         drop(command);
-        Terminal { master, child, vt: Vt::new(cols as usize, rows as usize), received: Vec::new() }
+        Terminal {
+            master,
+            child,
+            vt: Vt::new(cols as usize, rows as usize),
+            received: Vec::new(),
+        }
     }
 
     /// The process id of the program.
@@ -96,7 +116,11 @@ impl Terminal {
     /// Takes in what the program has written, waiting up to `wait` for more. False when the
     /// program has closed the terminal.
     fn pump(&mut self, wait: Duration) -> bool {
-        let mut fds = [PollFd { fd: self.master.as_raw_fd(), events: POLLIN, revents: 0 }];
+        let mut fds = [PollFd {
+            fd: self.master.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        }];
         // SAFETY: the pointer and count describe the one live entry above.
         if unsafe { poll(fds.as_mut_ptr(), 1, wait.as_millis() as c_int) } <= 0 {
             return true;
@@ -128,7 +152,10 @@ impl Terminal {
             }
             let open = self.pump(Duration::from_millis(50));
             if !open && !test(&self.vt) {
-                panic!("the program left while the test waited for: {what}\n{}", self.picture());
+                panic!(
+                    "the program left while the test waited for: {what}\n{}",
+                    self.picture()
+                );
             }
             if Instant::now() > deadline {
                 panic!("the screen never showed: {what}\n{}", self.picture());
@@ -160,7 +187,11 @@ impl Terminal {
     pub fn finish(mut self) -> (ExitStatus, String) {
         let deadline = Instant::now() + PATIENCE;
         while self.pump(Duration::from_millis(50)) {
-            assert!(Instant::now() < deadline, "the program never ended\n{}", self.picture());
+            assert!(
+                Instant::now() < deadline,
+                "the program never ended\n{}",
+                self.picture()
+            );
         }
         (self.child.wait().unwrap(), self.vt.screen())
     }

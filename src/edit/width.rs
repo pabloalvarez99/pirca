@@ -106,7 +106,17 @@ const WIDE: &[(u32, u32)] = &[
 ];
 
 fn within(ranges: &[(u32, u32)], code: u32) -> bool {
-    ranges.binary_search_by(|(first, last)| if code < *first { std::cmp::Ordering::Greater } else if code > *last { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }).is_ok()
+    ranges
+        .binary_search_by(|(first, last)| {
+            if code < *first {
+                std::cmp::Ordering::Greater
+            } else if code > *last {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 /// The columns `ch` takes: 0, 1 or 2. Control characters are the caller's business.
@@ -136,11 +146,19 @@ mod tests {
     fn the_tables_are_sorted_and_do_not_overlap() {
         for table in [ZERO, WIDE] {
             for pair in table.windows(2) {
-                assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{:x?} then {:x?}", pair[0], pair[1]);
+                assert!(
+                    pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0,
+                    "{:x?} then {:x?}",
+                    pair[0],
+                    pair[1]
+                );
             }
         }
         for (first, last) in ZERO {
-            assert!(!within(WIDE, *first) && !within(WIDE, *last), "{first:x} is in both tables");
+            assert!(
+                !within(WIDE, *first) && !within(WIDE, *last),
+                "{first:x} is in both tables"
+            );
         }
     }
 

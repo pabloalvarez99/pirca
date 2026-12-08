@@ -23,7 +23,10 @@ mod testing;
 mod textdiff;
 
 fn main() {
-    let args: Result<Vec<String>, _> = std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect();
+    let args: Result<Vec<String>, _> = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect();
     let status = match args {
         Ok(args) => cli::main(&args),
         Err(_) => {
