@@ -61,11 +61,11 @@ pub(super) fn main(spec: &Spec, exec: &Exec, identity: Identity, command_mask: s
 
     let code = match enter(spec, exec, identity, command_mask, &mut report) {
         Ok(sys::WaitStatus::Exited(code)) => {
-            let _ = writeln!(report, "X\t{code}");
+            tell(&mut report, &format!("X\t{code}"));
             code
         }
         Ok(sys::WaitStatus::Signaled(signal)) => {
-            let _ = writeln!(report, "S\t{signal}");
+            tell(&mut report, &format!("S\t{signal}"));
             128 + signal
         }
         Err(failure) => {
@@ -76,9 +76,26 @@ pub(super) fn main(spec: &Spec, exec: &Exec, identity: Identity, command_mask: s
     sys::exit_now(code)
 }
 
+/// Writes one line of the report, in one call.
+///
+/// Init and the command's process both write to this pipe. When the command cannot start,
+/// its process reports that at the moment init reports that the process exists. The kernel
+/// keeps apart what two processes write only when each writes its part in one call of at
+/// most a page. A line written in pieces can arrive with the other line in the middle of it.
+fn tell(report: &mut fs::File, line: &str) {
+    const PIPE_BUF: usize = 4096;
+    let mut line = line.replace('\n', " ");
+    let mut end = line.len().min(PIPE_BUF - 1);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line.truncate(end);
+    line.push('\n');
+    let _ = report.write_all(line.as_bytes());
+}
+
 fn write_failure(report: &mut fs::File, failure: &Failure) {
-    let detail = failure.detail.replace(['\t', '\n'], " ");
-    let _ = writeln!(report, "E\t{}\t{}\t{}", failure.stage, failure.errno, detail);
+    tell(report, &format!("E\t{}\t{}\t{}", failure.stage, failure.errno, failure.detail.replace('\t', " ")));
 }
 
 fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet, report: &mut fs::File) -> Step<sys::WaitStatus> {
@@ -122,7 +139,7 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
             // time limit counts from it, not from the building of the jail. And a signal
             // from the keyboard, which the kernel sends to every process of the terminal,
             // reaches the command itself once it exists. Before that, pirca has to act on it.
-            let _ = writeln!(report, "R");
+            tell(report, "R");
             wait_for(pid, &signals)
         }
     }
@@ -436,5 +453,40 @@ impl Assembly {
         }
         mount_new("tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(&format!("mode=1777,size={shm_mb}m")), &self.jail.make_dir(&dev.join("shm"))?)?;
         mount_new("devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some("newinstance,ptmxmode=0666,mode=0620"), &self.jail.make_dir(&dev.join("pts"))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    /// What each call wrote. A datagram socket hands them to the reader one call at a time.
+    fn written(write: impl FnOnce(&mut fs::File)) -> Vec<String> {
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        write(&mut fs::File::from(OwnedFd::from(writer)));
+        // Such a socket has no end to read up to, so the reader stops when nothing is left.
+        reader.set_nonblocking(true).unwrap();
+        let mut calls = Vec::new();
+        let mut buffer = vec![0u8; 1 << 16];
+        while let Ok(length) = reader.recv(&mut buffer) {
+            calls.push(String::from_utf8(buffer[..length].to_vec()).unwrap());
+        }
+        calls
+    }
+
+    #[test]
+    fn a_line_of_the_report_is_written_in_one_call() {
+        assert_eq!(written(|report| tell(report, "R")), ["R\n"]);
+        let failure = Failure { stage: "exec", errno: 2, detail: "no-such\tprogram".into() };
+        assert_eq!(written(|report| write_failure(report, &failure)), ["E\texec\t2\tno-such program\n"]);
+    }
+
+    #[test]
+    fn a_line_of_the_report_is_one_line_and_fits_in_what_the_kernel_keeps_whole() {
+        assert_eq!(written(|report| tell(report, "E\tcwd\t2\ta\nb")), ["E\tcwd\t2\ta b\n"]);
+        let long = written(|report| tell(report, &format!("E\tcwd\t2\t{}", "é".repeat(5000))));
+        assert_eq!(long.len(), 1);
+        assert!(long[0].len() <= 4096 && long[0].ends_with("é\n"), "{}", long[0].len());
     }
 }
