@@ -1,5 +1,10 @@
 //! Helpers shared by unit tests.
 
+/// The small terminal that the tests of the editor draw on. The tests that drive the built
+/// binary on a pseudo terminal use the same file.
+#[path = "../tests/support/vt.rs"]
+pub mod vt;
+
 use crate::store::layer;
 use std::fs;
 use std::path::{Path, PathBuf};

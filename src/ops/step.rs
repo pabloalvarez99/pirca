@@ -7,6 +7,7 @@ use crate::jail::{self, Exec, Exit, NoSink, Stdio, Usage};
 use crate::json::Json;
 use crate::policy::{self, Dirs, Scratch};
 use crate::store::journal::{exit_to_json, Event, LayerRef, Output, Program, ShellState, Step};
+use crate::store::tree::Tree;
 use crate::store::{layer, random_name, Workspace};
 use crate::sys;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ pub struct StepRequest {
     pub program: Program,
     /// Where the command starts. `None` means where the head's shell is.
     pub cwd: Option<PathBuf>,
+    /// Where the caller is, for a shell line. See [`shell_dir`].
+    pub caller_dir: Option<PathBuf>,
     pub io: Io,
     pub timeout: Option<Duration>,
     /// Keep nothing the command changed unless it exits with status 0.
@@ -78,12 +81,22 @@ impl StepReport {
 ///
 /// The shell that evaluates the line is the one that then reports, on descriptor 3, the
 /// directory and the exported variables it ended with, each terminated by a NUL byte.
-/// Descriptor 3 is closed while the line itself runs. A line that is killed reports nothing,
-/// and the shell's state stays as it was. The directory to start in can be gone, because an
-/// earlier line removed it. The line then runs where the shell already is, and says so.
-const SHELL_WRAPPER: &str = r#"trap '__pirca_status=$?; { printf "%s\0" "$PWD"; env -0; } 2>/dev/null >&3; exit $__pirca_status' EXIT
-cd -- "$2" 2>/dev/null || printf 'pirca: %s is gone, so this runs in %s\n' "$2" "$PWD" >&2
-eval "$1" 3>&-"#;
+/// Descriptor 3 is closed while the line itself runs. The directory to start in can be gone,
+/// because an earlier line removed it. The line then runs where the shell already is, and
+/// says so.
+///
+/// The report is what the shell does after the line, so a line that is killed, or that calls
+/// `exit`, reports nothing, and the shell's state stays as it was. An `EXIT` trap would
+/// report in the second case too, and it is not used on purpose. With an `EXIT` trap set,
+/// bash catches SIGINT instead of dying of it. Every program bash starts inherits that
+/// handler until the program replaces the process, and a Ctrl-C that arrives in between is
+/// taken by the handler and lost. The status is kept in a positional parameter, which no
+/// setting of the line can export.
+const SHELL_WRAPPER: &str = r##"cd -- "$2" 2>/dev/null || printf 'pirca: %s is gone, so this runs in %s\n' "$2" "$PWD" >&2
+eval "$1" 3>&-
+set -- "$?"
+{ printf '%s\0' "$PWD"; env -0; } 2>/dev/null >&3
+exit "$1""##;
 
 /// Variables the shell sets by itself on every run. They are not part of what a line changed.
 const SHELL_NOISE: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "TERM"];
@@ -113,6 +126,16 @@ fn parse_shell_state(bytes: &[u8]) -> Option<ShellState> {
     }
     env.sort();
     Some(ShellState { cwd, env })
+}
+
+/// The directory a shell line starts in at state `at`: where the line before it ended. A
+/// head that no shell line has run on has no such place yet. Its first line starts where the
+/// caller is, as a command typed in any shell would, if that is inside the workspace.
+pub fn shell_dir(tree: &Tree, at: usize, root: &Path, caller_dir: Option<&Path>) -> PathBuf {
+    match caller_dir {
+        Some(dir) if dir.starts_with(root) && !tree.has_shell_line(at) => dir.to_path_buf(),
+        _ => PathBuf::from(tree.shell(at).cwd),
+    }
 }
 
 /// The precise wall clock, in microseconds since the epoch.
@@ -159,7 +182,7 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     super::require_layers(workspace, &tree, at)?;
     let chain: Vec<String> = tree.chain(at).iter().map(|layer| layer.id.clone()).collect();
     let shell = tree.shell(at);
-    let cwd = request.cwd.clone().unwrap_or_else(|| PathBuf::from(&shell.cwd));
+    let cwd = request.cwd.clone().unwrap_or_else(|| shell_dir(&tree, at, &workspace.root, request.caller_dir.as_deref()));
     let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
 
     let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir());

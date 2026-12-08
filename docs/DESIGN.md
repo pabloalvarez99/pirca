@@ -44,12 +44,18 @@ A person works in the transactional shell:
 
 ```console
 $ pirca shell
-pirca:0 app$ rm -rf src tests
-pirca:1 app$ :undo
-back at step 0
-pirca:0 app$ make test
-pirca:1 app$ :diff --stat
-pirca:1 app$ :commit
+pirca: opened a workspace on /home/you/code/app
+pirca:0 $ rm -rf src tests
+[step 1: deleted 2 paths]
+pirca:1 $ :undo
+main moved from step 1 to step 0. A commit would write nothing.
+pirca:0 $ make test
+passed
+[step 2: wrote 1 file]
+pirca:2 $ :diff --summary
+A test.log  7 B
+pirca:2 $ :commit
+committed step 2: wrote 1 path (1 added) to /home/you/code/app.
 ```
 
 An agent gets the same shell as tools, over the Model Context Protocol:
@@ -153,7 +159,7 @@ other module knows where toolchains live or which paths are masked.
 
 ### Interface depth
 
-The public surface is about fourteen verbs. Behind them sit the namespace setup, overlay
+The public surface is seventeen verbs. Behind them sit the namespace setup, overlay
 semantics, a BPF assembler, journal recovery and conflict detection. A caller never orders
 operations: each verb takes its own locks, folds the journal and appends its event.
 
@@ -193,6 +199,12 @@ public plurality.
   tree, and it would be the wrong baseline, because a step sees edits made after the open.
 - We accept a deny list in the seccomp filter in exchange for running unmodified developer
   tools. The namespaces carry the isolation and the filter removes kernel attack surface.
+- We accept that a function, an alias or a variable that is not exported does not carry from
+  one line of the shell to the next, and that the shell has no job control, in exchange for a
+  shell whose whole state is in the journal and goes back with `undo`.
+- We accept that a line which calls `exit`, or which is killed, leaves the shell's directory
+  and variables as they were, in exchange for a shell in the jail that dies of Ctrl-C as any
+  program does.
 - We accept that pirca cannot read a file of yours that belongs to a group other than your own
   and whose mode shuts you out, in exchange for never changing a mode. A user namespace maps
   one group. `chmod u+r` in a step is the way through.
@@ -321,7 +333,8 @@ in a jail of its own. The shell that connects them is data. The line runs throug
 that reports, on a pipe the line itself cannot reach, the directory and the exported variables
 it ended with. The step records them, and the next line starts there. The state belongs to the
 step and not to a process, so `undo` rewinds the shell with the files, and a fork continues
-with a shell of its own. A line that is killed reports nothing, and the shell stays as it was.
+with a shell of its own. The report is the last thing the wrapper does. A line that is killed,
+or that ends the shell itself with `exit`, reports nothing, and the shell stays as it was.
 
 A captured command reads from `/dev/null`, so a line that waits for input ends instead of
 hanging. Its output goes to two files in the workspace as it arrives, up to 64 MiB a stream.
@@ -335,6 +348,126 @@ from the creation of the jail, and a 0.4 s limit expired before the command prin
 line. Init now reports the moment the command starts, and the limit counts from there. And when
 the reader of `pirca exec` goes away, as in `pirca exec yes | head`, pirca stops the command
 and reports the status a shell would, 141.
+
+### The interactive shell keeps nothing of its own
+
+`pirca shell` is a loop around the step that `exec` calls, and it holds nothing between two
+prompts. Before each prompt it folds the journal and takes three things from it: the step the
+head is at, the directory, and the exported variables. So `:undo` takes the directory and the
+variables back with the files. What a second `pirca` does to the workspace from another
+terminal shows at the next prompt, and if it ends the workspace, the shell says so and leaves.
+A script piped into `pirca shell` goes through the same code as a person typing. The scripted
+tests cover the logic, and the terminal tests cover only what a terminal adds.
+
+A line that starts with a colon and a letter is a pirca command. `:diff` calls the function
+that `pirca diff` calls. The one difference is where the workspace, the directory and the head
+come from. The shell hands over its own, and the command line looks them up. Both use one
+table of verbs. Three of them, `run`, `exec` and `shell`, are what a line of the shell already
+is, and the table refuses them there.
+
+Every line is a new shell process in a new jail. What carries over is what the journal
+records. A function, an alias or a variable that is not exported is gone at the next prompt,
+and there is no job control.
+
+A workspace opened from a subdirectory runs its first line there, as a command typed in any
+shell runs where it is typed. From the second line on, the journal says where.
+
+### A line editor without a library
+
+pirca has no dependencies, so it cannot link readline. The editor is 1,700 lines of this
+repository: a decoder for the bytes a keyboard sends, a buffer that moves by characters, words
+and lines, a history with reverse search, completion, and the code that draws.
+
+Drawing is where an editor is wrong without anyone noticing. A cursor that is one cell off
+looks right until the line wraps. So the tests read the screen and not the bytes.
+`tests/support/vt.rs` is a terminal in 150 lines: a grid of cells, a cursor, the line wrap that
+xterm delays until the next character arrives, and the control sequences the editor sends. One
+unit test draws 1,800 random lines, with double-width characters, combining marks and line
+breaks in them. It draws them in 300 rounds of six, each round at a random width from 4 to 33
+columns and each line over the one before. After every line the grid must equal what that line
+gives on a clear screen, with the cursor in the cell the editor meant. The integration tests
+start the real binary on a pseudo terminal, type at it, and feed what comes back to the same
+grid.
+
+A terminal written for the tests shares the assumptions of the code it tests. The same sessions
+were also run by hand inside tmux 3.8, down to a window of 20 columns with double-width
+characters at its right edge. tmux showed the same rows and the same cursor cell. That check is
+not automated.
+
+Three choices show at the keyboard. The terminal is in raw mode only while a line is read, so a
+command finds it as the person set it up. Pasted text arrives marked by the terminal and is
+inserted, never run, whatever line breaks it contains. And each prompt starts with a mark and a
+row of spaces. They put the prompt on a row of its own when the last command printed no final
+line break, and leave no trace when it did. zsh and fish do the same.
+
+### Tab completes against the jail, not the host
+
+Tab has to offer the files that the next command will see, and those are not the host's.
+Inside the jail the home directory and `/tmp` are the workspace's own, a masked path is
+hidden, and the root shows the state at the head. That state has the files that earlier steps
+created, which are not in the real directory yet, and lacks the ones they deleted, which still
+are.
+
+Building a jail to list a directory would cost a process and a whole mount table for every
+press of Tab. `shell::inside` answers without one. It takes the mount table that `policy`
+computes for a step, creates nothing, and walks the path through the table. Under the root it
+asks the view of the state, which is the code that `diff` and `commit` already rely on. Under a
+bind it reads the host path that would be mounted there. Under a tmpfs it finds nothing. It
+follows symbolic links by the jail's names, sixteen at most.
+
+The answer is exact under the root. Elsewhere it is off in two known ways, and the worst either
+does is offer a name that is not there or miss one that is. A toolchain directory is listed as
+the real one, without what earlier steps installed into it. A symbolic link in a system
+directory is followed on the host.
+
+Completion replaces only the last component of the word under the cursor. What was typed
+before it, such as `$HOME/` or `~/`, stays as typed, and the shell that runs the line expands
+it.
+
+### Ctrl-C has to reach a command that may not exist yet
+
+At a terminal, Ctrl-C is a signal that the kernel sends to every process of the foreground
+group. pirca leaves it to the command, as a shell leaves it to an editor or a debugger. pirca
+reads its own copy from a descriptor and goes on to record the step when the command ends.
+
+A test that pressed Ctrl-C the moment a line printed its first word passed on one run and
+failed on the next, on a machine with a load average above 100. The key had been lost, and
+`sleep 300` ran on. There were two causes, and both were pirca's.
+
+The first is the time before the command exists. The jail's init process is pid 1 of its
+namespace, and the kernel does not deliver SIGINT to a pid 1 that has no handler for it. While
+init mounted the jail, a Ctrl-C reached pirca, which left it to the command, and init, which
+never saw it. Then the command started. A script that pressed the key as soon as init existed found
+`sleep 987` still running 15 seconds later in 8 of 8 rounds. Init now reports the moment the
+command's process exists. A key that pirca reads before that report ends the step, with the
+status the signal would have given the command. The same script: 8 of 8 rounds ended within
+0.13 seconds, with status 130.
+
+The second is bash. The wrapper that reports a line's directory used an `EXIT` trap. A bash
+that runs a script dies of SIGINT, as any program does. Once an `EXIT` trap is set, it catches
+SIGINT instead, and its signal table in `/proc` shows that. A program that bash starts is a
+copy of bash until it replaces itself with that program, and for that moment it has bash's
+handler. A Ctrl-C that arrives then does not kill the copy, and the copy goes on to become
+`sleep`. bash, for its part, waits for the program, sees that it did not die of the signal,
+and treats the key as one the program handled, which is what its manual says it does. In the
+rounds where the key was lost, bash ran the rest of the line and ended with status 0.
+
+This is measurable without pirca. bash 5.3 ran `eval "echo started; sleep 300"` on a pseudo
+terminal and was sent Ctrl-C when `started` appeared, at a load average of 76 to 87. With
+`trap true EXIT` in front of the line, `sleep` survived in 44 of 100 rounds. Without it, in 0
+of 100. The same key in `pirca shell`, at a load average near 90, was lost in 30 of 60 rounds
+before the change and in 0 of 60 after it. The scripts are in `probes/`.
+
+The wrapper now reports after the line, with no trap, and that is where the rule about `exit`
+in the tradeoffs comes from. bash offers no way back: `trap - INT` installs the same handler.
+A test reads the signal table of the shell that runs a line and fails if SIGINT is caught
+there.
+
+The interactive shell adds a third case. It blocks its own signals for as long as it lives, so
+that a pirca command is never cut in half, and it reads them from a descriptor. A blocked
+signal stays blocked across `execve`. A command that inherited that mask could not be
+interrupted at all. So pirca records the signal mask it was started with, before it changes
+anything, and init gives the command exactly that mask.
 
 ### One binary crate
 
@@ -365,11 +498,19 @@ dead code is a warning the day it dies.
 - A step that changes the mode of the root directory itself leaves no trace in its layer.
 - Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor. pirca can detect this
   and explain it, but cannot work around it.
+- Ctrl-C does not stop a pirca command typed in the shell, such as a `:diff` of a large state.
+  The shell reads the signal only when the command is done.
+- After the terminal window changes size, the editor redraws the line, and rows of the old
+  width can stay on screen above it.
+- On a terminal that cannot be drawn on, with `TERM=dumb`, lines are read without the editor,
+  and Ctrl-C at the prompt ends the shell. The workspace stays open.
+- The wrapper of a shell line needs `env -0`, which GNU coreutils and busybox have. Only bash
+  has been run as the shell of a line. dash has not.
 - The root directory can be edited by its owner while a workspace is open. overlayfs leaves the
   behaviour of a mounted lower directory undefined when it changes. Is an optional snapshot of
   the root at open worth its cost?
 
 ## Next implementation step
 
-The interactive shell, with its own line editor, and the MCP server. Both are thin. They call
-the same step that `exec` calls.
+The MCP server. It is thin: every tool calls a function that a verb of the command line
+already calls.

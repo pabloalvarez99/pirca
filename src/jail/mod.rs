@@ -218,7 +218,7 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
     let (pid, pidfd) = match forked {
         Ok(sys::Fork::Child) => {
             let stdio = [null.map(OwnedFd::from), out_tx.map(OwnedFd::from), err_tx.map(OwnedFd::from)];
-            init::main(spec, exec, identity, previous_mask, stdio, side_tx.map(OwnedFd::from), report_tx.into())
+            init::main(spec, exec, identity, sys::starting_signal_mask(), stdio, side_tx.map(OwnedFd::from), report_tx.into())
         }
         Ok(sys::Fork::Parent { pid, pidfd }) => (pid, pidfd),
         Err(error) => {
@@ -231,6 +231,7 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
     let mut watch = Watch {
         pid,
         limit: exec.timeout,
+        started: false,
         deadline: None,
         kill_at: None,
         forced: None,
@@ -262,8 +263,10 @@ struct Watch {
     pid: sys::Pid,
     /// How long the command may run.
     limit: Option<Duration>,
-    /// When that time is up. Set when init reports that the command starts, so that a slow
-    /// machine does not spend the command's time on building the jail.
+    /// True once init has reported that the command's process exists.
+    started: bool,
+    /// When the command's time is up. Set when the command starts, so that a slow machine
+    /// does not spend the command's time on building the jail.
     deadline: Option<Instant>,
     /// Set once the jail has been asked to stop. At this instant it is killed.
     kill_at: Option<Instant>,
@@ -311,6 +314,27 @@ impl Watch {
             let timeout_ms = wake.map_or(-1, |at| at.saturating_duration_since(now).as_millis().min(60_000) as i32 + 1);
             sys::poll_fds(&mut fds, timeout_ms)?;
 
+            // Signals are looked at before init's report. A signal that was sent before the
+            // command existed is then always seen while `started` is still false: if the
+            // report of the start is here to be read, so is that signal.
+            if fds[SIGNALS].is_ready() {
+                while let Some(signal) = sys::read_signal(signals.as_fd())? {
+                    let from_keyboard = signal == sys::SIGINT || signal == sys::SIGQUIT;
+                    if self.forced.is_some() {
+                        continue;
+                    }
+                    if !(self.interactive && from_keyboard) {
+                        self.stop(Exit::Interrupted(signal), Instant::now());
+                    } else if !self.started {
+                        // At a terminal, the keys that send INT and QUIT reach the command
+                        // directly, and it decides what they mean. This one came while the
+                        // jail was still being built, so there was no command to reach, and
+                        // it would be lost. The command ends as that signal ends a command.
+                        self.forced = Some(Exit::Signal(signal));
+                        self.kill_at = Some(Instant::now());
+                    }
+                }
+            }
             for index in 0..PIDFD {
                 if !fds[index].is_ready() {
                     continue;
@@ -329,16 +353,6 @@ impl Watch {
             }
             if sink.gone() && self.forced.is_none() && ended.is_none() {
                 self.stop(Exit::Interrupted(sys::SIGPIPE), Instant::now());
-            }
-            if fds[SIGNALS].is_ready() {
-                while let Some(signal) = sys::read_signal(signals.as_fd())? {
-                    // At a terminal, the keys that send INT and QUIT reach the command directly,
-                    // and it decides what they mean. pirca only acts when it is the target.
-                    let from_keyboard = signal == sys::SIGINT || signal == sys::SIGQUIT;
-                    if self.forced.is_none() && !(self.interactive && from_keyboard) {
-                        self.stop(Exit::Interrupted(signal), Instant::now());
-                    }
-                }
             }
             if fds[PIDFD].is_ready() && ended.is_none() {
                 ended = sys::wait4_pid(self.pid, false)?;
@@ -365,7 +379,8 @@ impl Watch {
             }
             _ => {
                 self.report.extend_from_slice(bytes);
-                if self.deadline.is_none() && self.report.split(|byte| *byte == b'\n').any(|line| line == b"R") {
+                if !self.started && self.report.split(|byte| *byte == b'\n').any(|line| line == b"R") {
+                    self.started = true;
                     self.deadline = self.limit.map(|limit| Instant::now() + limit);
                 }
             }

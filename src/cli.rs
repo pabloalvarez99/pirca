@@ -14,6 +14,7 @@ use crate::policy;
 use crate::show;
 use crate::store::journal::Program;
 use crate::store::tree::{Status, MAIN};
+use crate::shell;
 use crate::store::{now_ms, Store, Workspace};
 use crate::sys;
 use std::io::{IsTerminal, Read, Write};
@@ -30,6 +31,19 @@ struct Verb {
     takes_command: bool,
     call: fn(&Invocation) -> Result<i32>,
 }
+
+/// A `pirca shell` that a verb was typed in. It settles what a verb otherwise takes from the
+/// process it runs in: which workspace is meant, where relative paths start, and which head
+/// is meant when none is named.
+pub struct Within<'a> {
+    pub workspace: &'a Workspace,
+    /// The directory the shell is in.
+    pub dir: &'a Path,
+    pub head: &'a str,
+}
+
+/// Verbs that make no sense inside the shell, where a line is run by typing it.
+const NOT_WITHIN: &[&str] = &["run", "exec", "shell"];
 
 struct Flag {
     name: &'static str,
@@ -76,6 +90,14 @@ const VERBS: &[Verb] = &[
         takes_command: true,
         call: exec,
     },
+    Verb {
+        name: "shell",
+        synopsis: "[options]",
+        about: "Open a prompt where every line is a step and `:undo` takes the last one back",
+        flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout"],
+        takes_command: false,
+        call: open_shell,
+    },
     Verb { name: "output", synopsis: "STEP", about: "Print what the command of a step printed", flags: &[], takes_command: false, call: output },
     Verb { name: "status", synopsis: "", about: "Show the workspace that covers this directory and what a commit would write", flags: &["--head"], takes_command: false, call: status },
     Verb { name: "diff", synopsis: "[--step STEP] [--summary] [PATH...]", about: "Show the changes as a patch", flags: &["--head", "--step", "--summary"], takes_command: false, call: show_diff },
@@ -93,15 +115,17 @@ const VERBS: &[Verb] = &[
 ];
 
 /// The arguments of one verb, parsed.
-struct Invocation {
+struct Invocation<'a> {
     flags: Vec<(&'static str, String)>,
     plain: Vec<String>,
     command: Vec<String>,
+    /// The shell the verb was typed in, when it was typed in one.
+    within: Option<&'a Within<'a>>,
 }
 
-impl Invocation {
-    fn parse(verb: &Verb, args: &[String]) -> Result<Invocation> {
-        let mut invocation = Invocation { flags: Vec::new(), plain: Vec::new(), command: Vec::new() };
+impl<'a> Invocation<'a> {
+    fn parse(verb: &Verb, args: &[String], within: Option<&'a Within<'a>>) -> Result<Invocation<'a>> {
+        let mut invocation = Invocation { flags: Vec::new(), plain: Vec::new(), command: Vec::new(), within };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if arg == "--" {
@@ -148,7 +172,20 @@ impl Invocation {
     }
 
     fn head(&self) -> &str {
-        self.value("--head").unwrap_or(MAIN)
+        self.value("--head").or(self.within.map(|within| within.head)).unwrap_or(MAIN)
+    }
+
+    /// The open workspace the verb acts on.
+    fn workspace(&self) -> Result<Workspace> {
+        match self.within {
+            Some(within) => Ok(within.workspace.clone()),
+            None => ops::require(&Store::locate()?, &here()?),
+        }
+    }
+
+    /// The directory that relative paths among the arguments start at.
+    fn dir(&self) -> Result<PathBuf> {
+        self.within.map_or_else(here, |within| Ok(within.dir.to_path_buf()))
     }
 
     fn number(&self, name: &str) -> Result<Option<usize>> {
@@ -229,9 +266,28 @@ fn dispatch(args: &[String]) -> Result<i32> {
         print!("{}", verb_help(verb));
         return Ok(0);
     }
-    let invocation = Invocation::parse(verb, rest)?;
+    let invocation = Invocation::parse(verb, rest, None)?;
     reach_own_files()?;
     (verb.call)(&invocation)
+}
+
+/// The verbs that can be typed inside `pirca shell`: name, arguments, what it does, options.
+pub fn verbs_within() -> impl Iterator<Item = (&'static str, &'static str, &'static str, &'static [&'static str])> {
+    VERBS.iter().filter(|verb| !NOT_WITHIN.contains(&verb.name)).map(|verb| (verb.name, verb.synopsis, verb.about, verb.flags))
+}
+
+/// Runs a verb typed inside `pirca shell`. `words` are the verb and its arguments.
+pub fn call_within(within: &Within, words: &[String]) -> Result<i32> {
+    let (name, rest) = words.split_first().ok_or_else(|| Error::new(Kind::Usage, "a pirca command is missing after the colon. See `:help`."))?;
+    if NOT_WITHIN.contains(&name.as_str()) {
+        return Err(Error::new(Kind::Usage, format!("`{name}` is for the command line. Here, a line that does not start with a colon is run as a step.")));
+    }
+    let verb = VERBS.iter().find(|verb| verb.name == name).ok_or_else(|| Error::new(Kind::Usage, format!("there is no `:{name}`. See `:help`.")))?;
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{}", verb_help(verb));
+        return Ok(0);
+    }
+    (verb.call)(&Invocation::parse(verb, rest, Some(within))?)
 }
 
 /// Commands leave files and directories with any mode they like, and some modes shut the
@@ -281,20 +337,17 @@ fn here() -> Result<PathBuf> {
     std::env::current_dir().map_err(|error| Error::new(Kind::Io, format!("cannot read the current directory: {error}")))
 }
 
-fn current() -> Result<Workspace> {
-    ops::require(&Store::locate()?, &here()?)
-}
-
 // ───────────────────────────── verbs ─────────────────────────────
 
-/// The workspace a `run` or an `exec` acts on, opened if there is none yet.
-fn workspace_for(invocation: &Invocation, cwd: &Path) -> Result<Workspace> {
+/// The workspace a `run`, an `exec` or a `shell` acts on, opened if there is none yet. The
+/// second value says whether this call opened it.
+fn workspace_for(invocation: &Invocation, cwd: &Path) -> Result<(Workspace, bool)> {
     let root = invocation.value("--root").map(Path::new);
     let (workspace, opened) = ops::find_or_open(&Store::locate()?, cwd, root, &invocation.policy_request()?)?;
     if opened {
         eprintln!("pirca: opened a workspace on {}", workspace.root.display());
     }
-    Ok(workspace)
+    Ok((workspace, opened))
 }
 
 fn run(invocation: &Invocation) -> Result<i32> {
@@ -302,12 +355,13 @@ fn run(invocation: &Invocation) -> Result<i32> {
         return Err(Error::new(Kind::Usage, "nothing to run. Usage: pirca run [options] COMMAND [ARG...]"));
     }
     let cwd = here()?;
-    let workspace = workspace_for(invocation, &cwd)?;
+    let (workspace, _) = workspace_for(invocation, &cwd)?;
     let cwd = if cwd.starts_with(&workspace.root) { cwd } else { workspace.root.clone() };
     let request = step::StepRequest {
         head: invocation.head().to_string(),
         program: Program::Argv(invocation.command.clone()),
         cwd: Some(cwd),
+        caller_dir: None,
         io: Io::Terminal,
         timeout: invocation.timeout()?,
         atomic: invocation.has("--atomic"),
@@ -344,11 +398,13 @@ fn exec(invocation: &Invocation) -> Result<i32> {
     let ran: Result<i32> = (|| {
         let line = shell_line(&invocation.command)?;
         let max_output = invocation.number("--max-output")?.unwrap_or(DEFAULT_MAX_OUTPUT);
-        let workspace = workspace_for(invocation, &here()?)?;
+        let here = here()?;
+        let (workspace, _) = workspace_for(invocation, &here)?;
         let request = step::StepRequest {
             head: invocation.head().to_string(),
             program: Program::Shell(line),
             cwd: None,
+            caller_dir: Some(here),
             io: Io::Recorded { echo: !json },
             timeout: invocation.timeout()?,
             atomic: invocation.has("--atomic"),
@@ -371,8 +427,17 @@ fn exec(invocation: &Invocation) -> Result<i32> {
     }
 }
 
+fn open_shell(invocation: &Invocation) -> Result<i32> {
+    if !invocation.plain.is_empty() {
+        return Err(Error::new(Kind::Usage, "`pirca shell` takes no arguments. `pirca exec LINE` runs one line."));
+    }
+    let caller_dir = here()?;
+    let (workspace, opened) = workspace_for(invocation, &caller_dir)?;
+    shell::run(&workspace, shell::Options { head: invocation.head().to_string(), timeout: invocation.timeout()?, opened, caller_dir })
+}
+
 fn output(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let number: usize = invocation.name("the step number")?.parse().map_err(|_| Error::new(Kind::Usage, "the step must be a number"))?;
     let step = tree.nodes.get(number).and_then(|node| node.step.as_ref()).ok_or_else(|| Error::new(Kind::Usage, format!("there is no step {number}. Steps go from 1 to {}.", tree.nodes.len() - 1)))?;
@@ -420,7 +485,7 @@ pub fn step_summary(report: &step::StepReport, root: &Path) -> String {
 const STATUS_LINES: usize = 20;
 
 fn status(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let head = tree.head(invocation.head())?;
     println!("workspace  {}", workspace.root.display());
@@ -483,7 +548,7 @@ fn under_root(root: &Path, cwd: &Path, given: &[String]) -> Result<Vec<PathBuf>>
 }
 
 fn show_diff(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let span = match invocation.number("--step")? {
         Some(step) if step == 0 || step >= tree.nodes.len() => return Err(Error::new(Kind::Usage, format!("there is no step {step}. Steps go from 1 to {}.", tree.nodes.len() - 1))),
@@ -492,7 +557,7 @@ fn show_diff(invocation: &Invocation) -> Result<i32> {
     };
     let (Span::Step(state) | Span::Since(state)) = span;
     ops::require_layers(&workspace, &tree, state)?;
-    let under = under_root(&workspace.root, &here()?, &invocation.plain)?;
+    let under = under_root(&workspace.root, &invocation.dir()?, &invocation.plain)?;
     let changes = diff::changes(&workspace, &tree, span, &under)?;
     let paint = Paint { color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() };
     let text = if invocation.has("--summary") { diff::summary(&changes, paint) } else { diff::patch(&changes, paint)? };
@@ -501,7 +566,7 @@ fn show_diff(invocation: &Invocation) -> Result<i32> {
 }
 
 fn commit_head(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let report = commit::commit(&workspace, invocation.head(), invocation.has("--force"))?;
     println!("committed step {}: wrote {} to {}.", report.state, report.counts.describe(), workspace.root.display());
     if !report.skipped.is_empty() {
@@ -515,7 +580,7 @@ fn commit_head(invocation: &Invocation) -> Result<i32> {
 }
 
 fn log(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let head = tree.head(invocation.head())?;
     let mut shown: Vec<usize> = if invocation.has("--all") { (0..tree.nodes.len()).collect() } else { tree.ancestry(head) };
@@ -561,34 +626,37 @@ fn report_move(workspace: &Workspace, head: &str, moved: nav::Moved) -> i32 {
 }
 
 fn undo(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let moved = nav::undo(&workspace, invocation.head(), invocation.count(1)?)?;
     Ok(report_move(&workspace, invocation.head(), moved))
 }
 
 fn redo(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let moved = nav::redo(&workspace, invocation.head(), invocation.count(1)?)?;
     Ok(report_move(&workspace, invocation.head(), moved))
 }
 
 fn goto(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let number = invocation.name("the step number")?.parse().map_err(|_| Error::new(Kind::Usage, "the step must be a number"))?;
     let moved = nav::goto(&workspace, invocation.head(), number)?;
     Ok(report_move(&workspace, invocation.head(), moved))
 }
 
 fn fork(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let name = invocation.name("the name of the new head")?;
     let at = nav::fork(&workspace, name, invocation.head(), invocation.number("--at")?)?;
-    println!("head {name} created at step {at}. Use it with --head {name}.");
+    match invocation.within {
+        Some(_) => println!("head {name} created at step {at}. `:head {name}` switches this shell to it."),
+        None => println!("head {name} created at step {at}. Use it with --head {name}."),
+    }
     Ok(0)
 }
 
-fn heads(_: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+fn heads(invocation: &Invocation) -> Result<i32> {
+    let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     for (name, at) in &tree.heads {
         let activity = match workspace.head_activity(name) {
@@ -601,15 +669,15 @@ fn heads(_: &Invocation) -> Result<i32> {
 }
 
 fn drop_head(invocation: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+    let workspace = invocation.workspace()?;
     let name = invocation.name("the head to remove")?;
     nav::drop_head(&workspace, name)?;
     println!("head {name} removed");
     Ok(0)
 }
 
-fn show_policy(_: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+fn show_policy(invocation: &Invocation) -> Result<i32> {
+    let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     for line in policy::describe(&tree.opened.policy, &workspace.root) {
         println!("{line}");
@@ -619,8 +687,8 @@ fn show_policy(_: &Invocation) -> Result<i32> {
     Ok(0)
 }
 
-fn discard(_: &Invocation) -> Result<i32> {
-    let workspace = current()?;
+fn discard(invocation: &Invocation) -> Result<i32> {
+    let workspace = invocation.workspace()?;
     let steps = ops::discard(&workspace)?;
     println!("discarded {} on {}. The directory is as it was.", show::count(steps as u64, "step", "steps"), workspace.root.display());
     Ok(0)

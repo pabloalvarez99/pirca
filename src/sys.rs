@@ -114,6 +114,8 @@ pub const SIGKILL: i32 = 9;
 pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
 pub const SIGCHLD: i32 = 17;
+/// Sent when the size of the terminal's window changes.
+pub const SIGWINCH: i32 = 28;
 
 const SYS_OPEN_TREE: c_long = 428;
 const SYS_MOVE_MOUNT: c_long = 429;
@@ -542,8 +544,24 @@ const SIG_SETMASK: c_int = 2;
 const SFD_NONBLOCK: c_int = 0o4000;
 const SFD_CLOEXEC: c_int = 0o2000000;
 
+/// The mask this process had before it changed it for the first time.
+static STARTING_MASK: std::sync::OnceLock<SigSet> = std::sync::OnceLock::new();
+
+/// The signal mask this process started with. A command gets this one, whatever pirca has
+/// blocked for itself since: a shell that blocks SIGINT to read it from a descriptor must not
+/// start commands that Ctrl-C cannot stop.
+pub fn starting_signal_mask() -> SigSet {
+    *STARTING_MASK.get_or_init(|| {
+        let mut current = SigSet::empty();
+        // SAFETY: a null set asks only for the current mask, which is written to a live value.
+        unsafe { sigprocmask(SIG_BLOCK, std::ptr::null(), &mut current) };
+        current
+    })
+}
+
 /// Adds `set` to the blocked signals and returns the mask that was in force before.
 pub fn block_signals(set: &SigSet) -> io::Result<SigSet> {
+    starting_signal_mask();
     let mut old = SigSet::empty();
     // SAFETY: both pointers refer to live values of the layout libc expects.
     cvt(unsafe { sigprocmask(SIG_BLOCK, set, &mut old) })?;
@@ -551,6 +569,7 @@ pub fn block_signals(set: &SigSet) -> io::Result<SigSet> {
 }
 
 pub fn set_signal_mask(set: &SigSet) -> io::Result<()> {
+    starting_signal_mask();
     // SAFETY: the pointer refers to a live value of the layout libc expects.
     cvt(unsafe { sigprocmask(SIG_SETMASK, set, std::ptr::null_mut()) }).map(drop)
 }

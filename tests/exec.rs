@@ -34,6 +34,43 @@ fn a_line_runs_where_the_last_one_left_off() {
 }
 
 #[test]
+fn a_line_that_ends_itself_leaves_the_shell_where_it_was() {
+    let sandbox = Sandbox::new("exec-exit");
+    sandbox.write("src/lib.rs", "pub fn f() {}\n");
+    let root = sandbox.root.display().to_string();
+
+    // The line's own status comes back, and what it wrote is a step like any other.
+    let left = sandbox.pirca(&["exec", "--root", ".", "cd src && export HALF=done && touch made && exit 7"]);
+    assert_eq!(left.status.code(), Some(7), "{}", text(&left.stderr));
+    assert!(sandbox.ok(&["diff", "--summary"]).contains("src/made"));
+    // Its directory and its variable went with the shell that ended.
+    assert_eq!(sandbox.ok(&["exec", "echo \"[$HALF]\"; pwd"]), format!("[]\n{root}\n"));
+
+    // A line can make the shell export every variable it sets. The wrapper sets none, so
+    // the next line gets the line's variable and nothing of pirca's.
+    sandbox.ok(&["exec", "set -a; MINE=1"]);
+    assert_eq!(sandbox.ok(&["exec", "echo $MINE; env | grep -c '^__' || true"]), "1\n0\n");
+}
+
+/// The shell that runs a line must die of Ctrl-C as any program does. If it catches the
+/// signal, so does every program it starts, until that program replaces the process, and a
+/// key pressed in between is lost. bash catches it as soon as an `EXIT` trap is set.
+#[test]
+fn the_shell_that_runs_a_line_does_not_catch_the_interrupt_signal() {
+    let sandbox = Sandbox::new("exec-sigint");
+    // Only builtins: while a shell waits for a program it holds a handler of its own.
+    let probe = "while read -r name mask; do case $name in SigCgt:|SigIgn:) echo \"$name $mask\";; esac; done < /proc/$$/status";
+    let printed = sandbox.ok(&["exec", "--root", ".", probe]);
+    for line in printed.lines() {
+        let (name, mask) = line.split_once(' ').unwrap();
+        let mask = u64::from_str_radix(mask.trim(), 16).unwrap();
+        // Signal 2 is the second bit.
+        assert_eq!(mask & 0b10, 0, "SIGINT is in {name} of the shell that runs a line: {printed}");
+    }
+    assert_eq!(printed.lines().count(), 2, "{printed}");
+}
+
+#[test]
 fn several_arguments_are_a_command_and_reach_it_unchanged() {
     let sandbox = Sandbox::new("exec-args");
     let printed = sandbox.ok(&["exec", "--root", ".", "printf", "%s|", "two words", "it's", "$HOME", "a;b", ""]);

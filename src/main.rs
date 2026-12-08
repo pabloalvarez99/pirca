@@ -5,12 +5,14 @@
 
 mod cli;
 mod crash;
+mod edit;
 mod error;
 mod hash;
 mod jail;
 mod json;
 mod ops;
 mod policy;
+mod shell;
 mod show;
 mod store;
 mod sys;

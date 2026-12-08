@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+pub mod pty;
+pub mod vt;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -46,7 +49,8 @@ impl Sandbox {
         fs::read_to_string(self.root.join(path)).unwrap()
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    /// `pirca` with these arguments, set to run in the root with this sandbox's store and home.
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pirca"));
         command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home).env_remove("PIRCA_CRASH_AT");
         command

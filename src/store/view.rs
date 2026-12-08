@@ -296,6 +296,29 @@ impl<'a> Level<'a> {
         Ok(Some(Node { kind, mode: decided.mode, location, origin: Origin::Layer }))
     }
 
+    /// Everything this level shows, by name.
+    pub fn list(&self) -> io::Result<Vec<(OsString, Node)>> {
+        let mut names: BTreeSet<OsString> = self.decided.into_iter().flat_map(|decided| decided.keys().cloned()).collect();
+        if self.shows_real {
+            match fs::read_dir(self.view.root.join(&self.path)) {
+                Ok(entries) => {
+                    for entry in entries {
+                        names.insert(entry?.file_name());
+                    }
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut listed = Vec::new();
+        for name in names {
+            if let Some(node) = self.node(&name)? {
+                listed.push((name, node));
+            }
+        }
+        Ok(listed)
+    }
+
     /// The level of the directory `name` inside this one.
     pub fn enter(&self, name: &OsStr) -> Level<'a> {
         let decided = self.decided(name);

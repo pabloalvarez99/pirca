@@ -6,7 +6,7 @@
 //!
 //! The fold is where the journal is validated. Code that holds a [`Tree`] can trust it.
 
-use super::journal::{Event, LayerRef, Opened, Record, ShellState, StateId, Step};
+use super::journal::{Event, LayerRef, Opened, Program, Record, ShellState, StateId, Step};
 use crate::error::{Error, Kind, Result};
 use crate::hash::Digest;
 use std::collections::{BTreeMap, HashMap};
@@ -148,6 +148,12 @@ impl Tree {
             .into_iter()
             .find_map(|index| self.nodes[index].step.as_ref()?.shell.clone())
             .unwrap_or_else(|| ShellState { cwd: self.opened.root.clone(), env: self.opened.env.clone() })
+    }
+
+    /// True when a shell line ran on the way to this state. Until one has, the shell has no
+    /// directory of its own.
+    pub fn has_shell_line(&self, node: usize) -> bool {
+        self.ancestry(node).into_iter().any(|index| matches!(self.nodes[index].step.as_ref().map(|step| &step.program), Some(Program::Shell(_))))
     }
 
     pub fn children(&self, node: usize) -> Vec<usize> {

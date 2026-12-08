@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! E<TAB>stage<TAB>errno<TAB>detail    the jail could not be built, or the command could not start
-//! R                                    the jail is built and the command starts now
+//! R                                    the jail is built and the command's process exists
 //! X<TAB>code                           the command exited
 //! S<TAB>signal                         the command was killed by a signal
 //! ```
@@ -111,15 +111,20 @@ fn enter(spec: &Spec, exec: &Exec, identity: Identity, command_mask: sys::SigSet
     sys::block_signals(&watched).stage("init", || "signal mask".into())?;
     let signals = sys::signal_fd(&watched).stage("init", || "signal descriptor".into())?;
 
-    // The time limit of a command counts from here, not from the building of its jail.
-    let _ = writeln!(report, "R");
     match sys::clone3(0).stage("init", || "fork".into())? {
         sys::Fork::Child => {
             let failure = start_command(exec, command_mask);
             write_failure(report, &failure);
             sys::exit_now(127)
         }
-        sys::Fork::Parent { pid, .. } => wait_for(pid, &signals),
+        sys::Fork::Parent { pid, .. } => {
+            // The command's process exists from here on. Two things hang on this line. The
+            // time limit counts from it, not from the building of the jail. And a signal
+            // from the keyboard, which the kernel sends to every process of the terminal,
+            // reaches the command itself once it exists. Before that, pirca has to act on it.
+            let _ = writeln!(report, "R");
+            wait_for(pid, &signals)
+        }
     }
 }
 

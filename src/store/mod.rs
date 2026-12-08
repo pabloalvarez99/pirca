@@ -143,6 +143,7 @@ impl Store {
     }
 }
 
+#[derive(Clone)]
 pub struct Workspace {
     pub dir: PathBuf,
     /// The real directory this workspace is a transaction on.
