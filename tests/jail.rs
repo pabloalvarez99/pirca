@@ -102,13 +102,15 @@ fn the_second_fence_leaves_alone_what_commands_do() {
         .contains("by its other name\n"));
 
     // And /dev holds devices, not files. Without the second fence it is a place to write.
-    let made = sandbox.step_ok("echo x > /dev/made 2>/dev/null; echo $?");
+    // The status of a redirection that fails is the shell's own choice, 1 in bash and 2 in
+    // dash, so the script says in words which way it went.
+    let made = sandbox.step_ok("{ echo x > /dev/made; } 2>/dev/null && echo made || echo refused");
     assert_eq!(
         made,
         if has_second_fence(&sandbox) {
-            "1\n"
+            "refused\n"
         } else {
-            "0\n"
+            "made\n"
         }
     );
 }

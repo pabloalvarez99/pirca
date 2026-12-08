@@ -55,8 +55,9 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # Every suite runs even when one fails, so that one run shows all there is to fix.
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Try the jail from the inside
         run: target/release/pirca selftest
