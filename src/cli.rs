@@ -6,6 +6,7 @@
 use crate::error::{Error, Kind, Result};
 use crate::jail;
 use crate::json::Json;
+use crate::mcp;
 use crate::ops::capture::{self, Channel};
 use crate::ops::diff::{Counts, Paint, Span};
 use crate::ops::step::Io;
@@ -21,6 +22,17 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+/// Adds a line to what a verb answers with.
+macro_rules! say {
+    ($out:expr) => {
+        $out.push('\n')
+    };
+    ($out:expr, $($arg:tt)*) => {{
+        $out.push_str(&format!($($arg)*));
+        $out.push('\n');
+    }};
+}
+
 struct Verb {
     name: &'static str,
     /// What follows the verb on the command line.
@@ -29,7 +41,10 @@ struct Verb {
     flags: &'static [&'static str],
     /// The first plain argument starts a command, and everything after it belongs to it.
     takes_command: bool,
-    call: fn(&Invocation) -> Result<i32>,
+    /// Does the work and returns the exit status. What the verb has to say goes into the
+    /// text, which the caller prints or hands on. Only the verbs that pass a command's own
+    /// output through write to standard output themselves.
+    call: fn(&Invocation, &mut String) -> Result<i32>,
 }
 
 /// A `pirca shell` that a verb was typed in. It settles what a verb otherwise takes from the
@@ -42,8 +57,9 @@ pub struct Within<'a> {
     pub head: &'a str,
 }
 
-/// Verbs that make no sense inside the shell, where a line is run by typing it.
-const NOT_WITHIN: &[&str] = &["run", "exec", "shell"];
+/// Verbs that are not called from within the shell or by the MCP server. Both run a command
+/// in their own way, and neither starts a second one of itself.
+const NOT_WITHIN: &[&str] = &["run", "exec", "shell", "mcp"];
 
 struct Flag {
     name: &'static str,
@@ -71,6 +87,7 @@ const FLAGS: &[Flag] = &[
     Flag { name: "--force", value: None, about: "write over real files that changed after the steps that replaced them" },
     Flag { name: "--json", value: None, about: "print the result as one JSON object on standard output, with the command's output inside it" },
     Flag { name: "--max-output", value: Some("BYTES"), about: "with --json, how much of each output stream to include (default 16384)" },
+    Flag { name: "--allow-commit", value: None, about: "let the agent end the workspace itself, with the tools `commit` and `discard`" },
 ];
 
 const VERBS: &[Verb] = &[
@@ -97,6 +114,14 @@ const VERBS: &[Verb] = &[
         flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout"],
         takes_command: false,
         call: open_shell,
+    },
+    Verb {
+        name: "mcp",
+        synopsis: "[options]",
+        about: "Serve an agent's client over the Model Context Protocol, on standard input and output",
+        flags: &["--root", "--net", "--ro", "--share", "--mask", "--env", "--head", "--timeout", "--allow-commit"],
+        takes_command: false,
+        call: serve_agent,
     },
     Verb { name: "output", synopsis: "STEP", about: "Print what the command of a step printed", flags: &[], takes_command: false, call: output },
     Verb { name: "status", synopsis: "", about: "Show the workspace that covers this directory and what a commit would write", flags: &["--head"], takes_command: false, call: status },
@@ -268,7 +293,10 @@ fn dispatch(args: &[String]) -> Result<i32> {
     }
     let invocation = Invocation::parse(verb, rest, None)?;
     reach_own_files()?;
-    (verb.call)(&invocation)
+    let mut said = String::new();
+    let status = (verb.call)(&invocation, &mut said);
+    print!("{said}");
+    status
 }
 
 /// The verbs that can be typed inside `pirca shell`: name, arguments, what it does, options.
@@ -276,18 +304,20 @@ pub fn verbs_within() -> impl Iterator<Item = (&'static str, &'static str, &'sta
     VERBS.iter().filter(|verb| !NOT_WITHIN.contains(&verb.name)).map(|verb| (verb.name, verb.synopsis, verb.about, verb.flags))
 }
 
-/// Runs a verb typed inside `pirca shell`. `words` are the verb and its arguments.
-pub fn call_within(within: &Within, words: &[String]) -> Result<i32> {
+/// Runs a verb for a caller that has settled which workspace is meant: `pirca shell`, where
+/// the verb was typed after a colon, or the MCP server. `words` are the verb and its
+/// arguments. What the verb has to say is added to `said`, also when it then fails.
+pub fn call_within(within: &Within, words: &[String], said: &mut String) -> Result<i32> {
     let (name, rest) = words.split_first().ok_or_else(|| Error::new(Kind::Usage, "a pirca command is missing after the colon. See `:help`."))?;
     if NOT_WITHIN.contains(&name.as_str()) {
         return Err(Error::new(Kind::Usage, format!("`{name}` is for the command line. Here, a line that does not start with a colon is run as a step.")));
     }
     let verb = VERBS.iter().find(|verb| verb.name == name).ok_or_else(|| Error::new(Kind::Usage, format!("there is no `:{name}`. See `:help`.")))?;
     if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print!("{}", verb_help(verb));
+        said.push_str(&verb_help(verb));
         return Ok(0);
     }
-    (verb.call)(&Invocation::parse(verb, rest, Some(within))?)
+    (verb.call)(&Invocation::parse(verb, rest, Some(within))?, said)
 }
 
 /// Commands leave files and directories with any mode they like, and some modes shut the
@@ -330,7 +360,17 @@ fn verb_help(verb: &Verb) -> String {
     if verb.flags.iter().any(|flag| OPENING.contains(flag)) {
         text.push_str("\nThe options from --root to --env apply only when this command opens a new workspace.\n");
     }
+    if verb.flags.contains(&"--allow-commit") {
+        text.push_str(&format!("\nWith --timeout, a command of the agent that names no limit of its own gets this one.\nWithout it, that limit is {} seconds.\n", mcp::DEFAULT_TIMEOUT.as_secs()));
+    }
     text
+}
+
+/// Whether a verb has an option, and if so whether the option takes a value.
+#[cfg(test)]
+pub fn option_of(verb: &str, flag: &str) -> Option<bool> {
+    let verb = VERBS.iter().find(|candidate| candidate.name == verb)?;
+    FLAGS.iter().find(|candidate| candidate.name == flag && verb.flags.contains(&candidate.name)).map(|flag| flag.value.is_some())
 }
 
 fn here() -> Result<PathBuf> {
@@ -350,12 +390,23 @@ fn workspace_for(invocation: &Invocation, cwd: &Path) -> Result<(Workspace, bool
     Ok((workspace, opened))
 }
 
-fn run(invocation: &Invocation) -> Result<i32> {
+/// Runs a step for a verb that opens the workspace when there is none. If it did open it and
+/// the command then could not run, the workspace is closed again: it would be an empty one
+/// that nobody asked for.
+fn step_in(workspace: &Workspace, opened: bool, request: step::StepRequest) -> Result<step::StepReport> {
+    step::step(workspace, request).inspect_err(|_| {
+        if opened && ops::drop_unused(workspace) {
+            eprintln!("pirca: nothing ran, so the workspace on {} was closed again.", workspace.root.display());
+        }
+    })
+}
+
+fn run(invocation: &Invocation, _: &mut String) -> Result<i32> {
     if invocation.command.is_empty() {
         return Err(Error::new(Kind::Usage, "nothing to run. Usage: pirca run [options] COMMAND [ARG...]"));
     }
     let cwd = here()?;
-    let (workspace, _) = workspace_for(invocation, &cwd)?;
+    let (workspace, opened) = workspace_for(invocation, &cwd)?;
     let cwd = if cwd.starts_with(&workspace.root) { cwd } else { workspace.root.clone() };
     let request = step::StepRequest {
         head: invocation.head().to_string(),
@@ -363,10 +414,11 @@ fn run(invocation: &Invocation) -> Result<i32> {
         cwd: Some(cwd),
         caller_dir: None,
         io: Io::Terminal,
+        caller: None,
         timeout: invocation.timeout()?,
         atomic: invocation.has("--atomic"),
     };
-    let report = step::step(&workspace, request)?;
+    let report = step_in(&workspace, opened, request)?;
     eprintln!("pirca: {}", step_summary(&report, &workspace.root));
     Ok(report.exit.status())
 }
@@ -393,25 +445,26 @@ fn shell_line(command: &[String]) -> Result<String> {
 
 const DEFAULT_MAX_OUTPUT: usize = 16 * 1024;
 
-fn exec(invocation: &Invocation) -> Result<i32> {
+fn exec(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let json = invocation.has("--json");
     let ran: Result<i32> = (|| {
         let line = shell_line(&invocation.command)?;
         let max_output = invocation.number("--max-output")?.unwrap_or(DEFAULT_MAX_OUTPUT);
         let here = here()?;
-        let (workspace, _) = workspace_for(invocation, &here)?;
+        let (workspace, opened) = workspace_for(invocation, &here)?;
         let request = step::StepRequest {
             head: invocation.head().to_string(),
             program: Program::Shell(line),
             cwd: None,
             caller_dir: Some(here),
             io: Io::Recorded { echo: !json },
+            caller: None,
             timeout: invocation.timeout()?,
             atomic: invocation.has("--atomic"),
         };
-        let report = step::step(&workspace, request)?;
+        let report = step_in(&workspace, opened, request)?;
         if json {
-            println!("{}", report.to_json(max_output)?);
+            say!(out, "{}", report.to_json(max_output)?);
             return Ok(0);
         }
         eprintln!("pirca: {}", step_summary(&report, &workspace.root));
@@ -420,14 +473,14 @@ fn exec(invocation: &Invocation) -> Result<i32> {
     match ran {
         // With --json the caller reads one object from standard output whatever happened.
         Err(error) if json => {
-            println!("{}", Json::object([("error", Json::object([("kind", error.kind.name().into()), ("message", error.message.as_str().into())]))]));
+            say!(out, "{}", Json::object([("error", Json::object([("kind", error.kind.name().into()), ("message", error.message.as_str().into())]))]));
             Ok(error.exit_code())
         }
         other => other,
     }
 }
 
-fn open_shell(invocation: &Invocation) -> Result<i32> {
+fn open_shell(invocation: &Invocation, _: &mut String) -> Result<i32> {
     if !invocation.plain.is_empty() {
         return Err(Error::new(Kind::Usage, "`pirca shell` takes no arguments. `pirca exec LINE` runs one line."));
     }
@@ -436,7 +489,21 @@ fn open_shell(invocation: &Invocation) -> Result<i32> {
     shell::run(&workspace, shell::Options { head: invocation.head().to_string(), timeout: invocation.timeout()?, opened, caller_dir })
 }
 
-fn output(invocation: &Invocation) -> Result<i32> {
+fn serve_agent(invocation: &Invocation, _: &mut String) -> Result<i32> {
+    if !invocation.plain.is_empty() {
+        return Err(Error::new(Kind::Usage, "`pirca mcp` takes no arguments. The agent's client sends what to run."));
+    }
+    mcp::serve(mcp::Options {
+        head: invocation.head().to_string(),
+        timeout: invocation.timeout()?.unwrap_or(mcp::DEFAULT_TIMEOUT),
+        may_end: invocation.has("--allow-commit"),
+        root: invocation.value("--root").map(PathBuf::from),
+        policy: invocation.policy_request()?,
+        dir: here()?,
+    })
+}
+
+fn output(invocation: &Invocation, _: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let number: usize = invocation.name("the step number")?.parse().map_err(|_| Error::new(Kind::Usage, "the step must be a number"))?;
@@ -468,6 +535,11 @@ fn output(invocation: &Invocation) -> Result<i32> {
 
 /// One line that says what a step did and that the real directory is as it was.
 pub fn step_summary(report: &step::StepReport, root: &Path) -> String {
+    format!("{}. {} is untouched.", step_outcome(report), root.display())
+}
+
+/// How a step ended and what it changed, without a full stop.
+pub fn step_outcome(report: &step::StepReport) -> String {
     let did = match (&report.layer, report.rolled_back) {
         (_, true) => "its changes were dropped (--atomic)".to_string(),
         (None, false) => "changed nothing".to_string(),
@@ -478,23 +550,23 @@ pub fn step_summary(report: &step::StepReport, root: &Path) -> String {
             (written, deleted) => format!("wrote {}, deleted {}", show::count(written, "file", "files"), show::count(deleted, "path", "paths")),
         },
     };
-    format!("step {} {} after {}, {did}. {} is untouched.", report.number, show::exit(report.exit), show::duration(report.usage.wall_ms), root.display())
+    format!("step {} {} after {}, {did}", report.number, show::exit(report.exit), show::duration(report.usage.wall_ms))
 }
 
 /// How many changed paths `status` lists before it points at `diff --summary`.
 const STATUS_LINES: usize = 20;
 
-fn status(invocation: &Invocation) -> Result<i32> {
+fn status(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let head = tree.head(invocation.head())?;
-    println!("workspace  {}", workspace.root.display());
-    println!("opened     {}, {} since", show::ago(tree.nodes[0].at_ms, now_ms()), show::count(tree.nodes.len() as u64 - 1, "step", "steps"));
+    say!(out, "workspace  {}", workspace.root.display());
+    say!(out, "opened     {}, {} since", show::ago(tree.nodes[0].at_ms, now_ms()), show::count(tree.nodes.len() as u64 - 1, "step", "steps"));
     for (name, at) in &tree.heads {
         let busy = workspace.head_activity(name).map(|note| format!(", running {}", note.get("doing").map(|doing| doing.to_string()).unwrap_or_default())).unwrap_or_default();
-        println!("head       {name} at step {at}{busy}");
+        say!(out, "head       {name} at step {at}{busy}");
     }
-    println!();
+    say!(out);
 
     ops::require_layers(&workspace, &tree, head)?;
     let changes = diff::changes(&workspace, &tree, Span::Since(head), &[])?;
@@ -502,27 +574,27 @@ fn status(invocation: &Invocation) -> Result<i32> {
     let paint = Paint { color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() };
     let of_head = if tree.heads.len() > 1 { format!(" of {}", invocation.head()) } else { String::new() };
     if changes.is_empty() {
-        println!("A commit{of_head} would write nothing.");
+        say!(out, "A commit{of_head} would write nothing.");
     } else {
-        println!("A commit{of_head} would write {}:", Counts::of(&changes).describe());
+        say!(out, "A commit{of_head} would write {}:", Counts::of(&changes).describe());
         let conflicting: Vec<&Path> = conflicts.iter().map(|change| change.path.as_path()).collect();
         for line in diff::summary(&changes[..changes.len().min(STATUS_LINES)], paint).lines() {
-            println!("  {line}");
+            say!(out, "  {line}");
         }
         if changes.len() > STATUS_LINES {
-            println!("  and {} more. `pirca diff --summary` lists them all.", changes.len() - STATUS_LINES);
+            say!(out, "  and {} more. `pirca diff --summary` lists them all.", changes.len() - STATUS_LINES);
         }
         if !conflicting.is_empty() {
-            println!("\n{} changed in {} after the step that replaced {} had started:", show::count(conflicting.len() as u64, "path", "paths"), workspace.root.display(), if conflicting.len() == 1 { "it" } else { "them" });
+            say!(out, "\n{} changed in {} after the step that replaced {} had started:", show::count(conflicting.len() as u64, "path", "paths"), workspace.root.display(), if conflicting.len() == 1 { "it" } else { "them" });
             for path in conflicting.iter().take(STATUS_LINES) {
-                println!("  {}", path.display());
+                say!(out, "  {}", path.display());
             }
-            println!("`pirca commit` will refuse to write over {}.", if conflicting.len() == 1 { "it" } else { "them" });
+            say!(out, "`pirca commit` will refuse to write over {}.", if conflicting.len() == 1 { "it" } else { "them" });
         }
     }
     match &tree.status {
-        Status::Committing(head) => println!("\nA commit of head {head:?} was interrupted. Run `pirca commit --head {head}` to finish it."),
-        _ => println!("Nothing has been written to {}.", workspace.root.display()),
+        Status::Committing(head) => say!(out, "\nA commit of head {head:?} was interrupted. Run `pirca commit --head {head}` to finish it."),
+        _ => say!(out, "Nothing has been written to {}.", workspace.root.display()),
     }
     Ok(0)
 }
@@ -547,7 +619,7 @@ fn under_root(root: &Path, cwd: &Path, given: &[String]) -> Result<Vec<PathBuf>>
         .collect()
 }
 
-fn show_diff(invocation: &Invocation) -> Result<i32> {
+fn show_diff(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let span = match invocation.number("--step")? {
@@ -561,32 +633,32 @@ fn show_diff(invocation: &Invocation) -> Result<i32> {
     let changes = diff::changes(&workspace, &tree, span, &under)?;
     let paint = Paint { color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() };
     let text = if invocation.has("--summary") { diff::summary(&changes, paint) } else { diff::patch(&changes, paint)? };
-    print!("{text}");
+    out.push_str(&text);
     Ok(0)
 }
 
-fn commit_head(invocation: &Invocation) -> Result<i32> {
+fn commit_head(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let report = commit::commit(&workspace, invocation.head(), invocation.has("--force"))?;
-    println!("committed step {}: wrote {} to {}.", report.state, report.counts.describe(), workspace.root.display());
+    say!(out, "committed step {}: wrote {} to {}.", report.state, report.counts.describe(), workspace.root.display());
     if !report.skipped.is_empty() {
         let names: Vec<String> = report.skipped.iter().map(|path| path.display().to_string()).collect();
-        println!("not written, because a socket or a device cannot be copied: {}", names.join(", "));
+        say!(out, "not written, because a socket or a device cannot be copied: {}", names.join(", "));
     }
     for (name, steps) in &report.dropped {
-        println!("head {name} was dropped with {} that were not committed.", show::count(*steps as u64, "step", "steps"));
+        say!(out, "head {name} was dropped with {} that were not committed.", show::count(*steps as u64, "step", "steps"));
     }
     Ok(0)
 }
 
-fn log(invocation: &Invocation) -> Result<i32> {
+fn log(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     let head = tree.head(invocation.head())?;
     let mut shown: Vec<usize> = if invocation.has("--all") { (0..tree.nodes.len()).collect() } else { tree.ancestry(head) };
     shown.sort_unstable();
     let now = now_ms();
-    println!("  step  parent  when      result                    time     files  command");
+    say!(out, "  step  parent  when      result                    time     files  command");
     for number in shown {
         let node = &tree.nodes[number];
         let heads: Vec<&str> = tree.heads.iter().filter(|(_, at)| **at == number).map(|(name, _)| name.as_str()).collect();
@@ -602,60 +674,60 @@ fn log(invocation: &Invocation) -> Result<i32> {
             ),
         };
         let names = if heads.is_empty() { String::new() } else { format!("  [{}]", heads.join(", ")) };
-        println!("{marker} {number:>4}  {parent:>6}  {:<8}  {result:<24}  {time:>7}  {changed:>5}  {command}{names}", show::ago(node.at_ms, now));
+        say!(out, "{marker} {number:>4}  {parent:>6}  {:<8}  {result:<24}  {time:>7}  {changed:>5}  {command}{names}", show::ago(node.at_ms, now));
     }
     Ok(0)
 }
 
 /// Says where a head went and what a commit would write from there.
-fn report_move(workspace: &Workspace, head: &str, moved: nav::Moved) -> i32 {
+fn report_move(workspace: &Workspace, head: &str, moved: nav::Moved, out: &mut String) -> i32 {
     if moved.from == moved.to {
-        println!("{head} stays at step {}.", moved.to);
+        say!(out, "{head} stays at step {}.", moved.to);
         return 0;
     }
     let pending = workspace.load().and_then(|tree| diff::changes(workspace, &tree, Span::Since(moved.to), &[]));
     match pending {
-        Ok(changes) => println!("{head} moved from step {} to step {}. A commit would write {}.", moved.from, moved.to, Counts::of(&changes).describe()),
+        Ok(changes) => say!(out, "{head} moved from step {} to step {}. A commit would write {}.", moved.from, moved.to, Counts::of(&changes).describe()),
         // The move itself is done and recorded. Only the courtesy of counting failed.
         Err(error) => {
-            println!("{head} moved from step {} to step {}.", moved.from, moved.to);
-            eprintln!("pirca: {error}");
+            say!(out, "{head} moved from step {} to step {}.", moved.from, moved.to);
+            say!(out, "pirca: {error}");
         }
     }
     0
 }
 
-fn undo(invocation: &Invocation) -> Result<i32> {
+fn undo(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let moved = nav::undo(&workspace, invocation.head(), invocation.count(1)?)?;
-    Ok(report_move(&workspace, invocation.head(), moved))
+    Ok(report_move(&workspace, invocation.head(), moved, out))
 }
 
-fn redo(invocation: &Invocation) -> Result<i32> {
+fn redo(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let moved = nav::redo(&workspace, invocation.head(), invocation.count(1)?)?;
-    Ok(report_move(&workspace, invocation.head(), moved))
+    Ok(report_move(&workspace, invocation.head(), moved, out))
 }
 
-fn goto(invocation: &Invocation) -> Result<i32> {
+fn goto(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let number = invocation.name("the step number")?.parse().map_err(|_| Error::new(Kind::Usage, "the step must be a number"))?;
     let moved = nav::goto(&workspace, invocation.head(), number)?;
-    Ok(report_move(&workspace, invocation.head(), moved))
+    Ok(report_move(&workspace, invocation.head(), moved, out))
 }
 
-fn fork(invocation: &Invocation) -> Result<i32> {
+fn fork(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let name = invocation.name("the name of the new head")?;
     let at = nav::fork(&workspace, name, invocation.head(), invocation.number("--at")?)?;
     match invocation.within {
-        Some(_) => println!("head {name} created at step {at}. `:head {name}` switches this shell to it."),
-        None => println!("head {name} created at step {at}. Use it with --head {name}."),
+        Some(_) => say!(out, "head {name} created at step {at}. `:head {name}` switches this shell to it."),
+        None => say!(out, "head {name} created at step {at}. Use it with --head {name}."),
     }
     Ok(0)
 }
 
-fn heads(invocation: &Invocation) -> Result<i32> {
+fn heads(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     for (name, at) in &tree.heads {
@@ -663,47 +735,47 @@ fn heads(invocation: &Invocation) -> Result<i32> {
             Some(note) => format!("running {} (process {})", note.get("doing").map(|doing| doing.to_string()).unwrap_or_default(), note.get("pid").map(|pid| pid.to_string()).unwrap_or_default()),
             None => "idle".to_string(),
         };
-        println!("{name:<16} step {at:<5} {activity}");
+        say!(out, "{name:<16} step {at:<5} {activity}");
     }
     Ok(0)
 }
 
-fn drop_head(invocation: &Invocation) -> Result<i32> {
+fn drop_head(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let name = invocation.name("the head to remove")?;
     nav::drop_head(&workspace, name)?;
-    println!("head {name} removed");
+    say!(out, "head {name} removed");
     Ok(0)
 }
 
-fn show_policy(invocation: &Invocation) -> Result<i32> {
+fn show_policy(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let tree = workspace.load()?;
     for line in policy::describe(&tree.opened.policy, &workspace.root) {
-        println!("{line}");
+        say!(out, "{line}");
     }
     let names: Vec<&str> = tree.opened.env.iter().map(|(name, _)| name.as_str()).collect();
-    println!("environment  {}", names.join(" "));
+    say!(out, "environment  {}", names.join(" "));
     Ok(0)
 }
 
-fn discard(invocation: &Invocation) -> Result<i32> {
+fn discard(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let steps = ops::discard(&workspace)?;
-    println!("discarded {} on {}. The directory is as it was.", show::count(steps as u64, "step", "steps"), workspace.root.display());
+    say!(out, "discarded {} on {}. The directory is as it was.", show::count(steps as u64, "step", "steps"), workspace.root.display());
     Ok(0)
 }
 
-fn list(_: &Invocation) -> Result<i32> {
+fn list(_: &Invocation, out: &mut String) -> Result<i32> {
     let store = Store::locate()?;
     let workspaces = store.list()?;
     if workspaces.is_empty() {
-        println!("no open workspaces in {}", store.dir().display());
+        say!(out, "no open workspaces in {}", store.dir().display());
     }
     let now = now_ms();
     for workspace in workspaces {
         let tree = workspace.load()?;
-        println!("{}  {}, opened {}", workspace.root.display(), show::count(tree.nodes.len() as u64 - 1, "step", "steps"), show::ago(tree.nodes[0].at_ms, now));
+        say!(out, "{}  {}, opened {}", workspace.root.display(), show::count(tree.nodes.len() as u64 - 1, "step", "steps"), show::ago(tree.nodes[0].at_ms, now));
     }
     Ok(0)
 }

@@ -64,7 +64,17 @@ An agent gets the same shell as tools, over the Model Context Protocol:
 { "mcpServers": { "pirca": { "command": "pirca", "args": ["mcp"] } } }
 ```
 
-The agent calls `exec`, reads the result, and calls `undo` when a step made things worse.
+The agent calls `exec`, reads the result, and calls `undo` when a step made things worse. The
+last line of every answer is pirca's, and it names what the command changed:
+
+```text
+exec {"command": "sed -i s/hello/goodbye/ src/main.rs && rm .gitignore && grep -n goodbye src/main.rs"}
+2:    println!("goodbye");
+[pirca: step 1 exited 0 after 222ms, wrote 1 file, deleted 1 path: D .gitignore, M src/main.rs.]
+
+undo {}
+main moved from step 1 to step 0. A commit would write nothing.
+```
 
 A script, or an agent that only has a shell, calls the same thing from the command line. Each
 call is one step, and the next one starts in the directory the last one ended in:
@@ -159,7 +169,7 @@ other module knows where toolchains live or which paths are masked.
 
 ### Interface depth
 
-The public surface is seventeen verbs. Behind them sit the namespace setup, overlay
+The public surface is eighteen verbs. Behind them sit the namespace setup, overlay
 semantics, a BPF assembler, journal recovery and conflict detection. A caller never orders
 operations: each verb takes its own locks, folds the journal and appends its event.
 
@@ -205,6 +215,9 @@ public plurality.
 - We accept that a line which calls `exit`, or which is killed, leaves the shell's directory
   and variables as they were, in exchange for a shell in the jail that dies of Ctrl-C as any
   program does.
+- We accept that the MCP server answers one call at a time, and that a command's output
+  arrives when the command has ended, in exchange for a server with one thread and no state
+  of its own. Calls that arrive while a command runs wait their turn.
 - We accept that pirca cannot read a file of yours that belongs to a group other than your own
   and whose mode shuts you out, in exchange for never changing a mode. A user namespace maps
   one group. `chmod u+r` in a step is the way through.
@@ -469,6 +482,88 @@ signal stays blocked across `execve`. A command that inherited that mask could n
 interrupted at all. So pirca records the signal mask it was started with, before it changes
 anything, and init gives the command exactly that mask.
 
+### The MCP server holds a line to the client and nothing else
+
+`pirca mcp` is the third way in, after the command line and the shell. It keeps nothing
+between two calls. For every call it asks the store which workspace covers the directory and
+reads that workspace's journal. A person can run `pirca status` in a terminal while the agent
+works, take a step back there, or commit, and the agent's next call finds what the person
+left. After a commit there is no workspace. The next `exec` opens one on the files as they
+are now, and the agent's work goes on.
+
+Most tools are verbs. The server has one table of tools, and an entry says where each
+argument of a tool goes: to a word of the verb's command line, to one of its options, or
+nowhere. The schema the client gets, the check of a call's arguments and the call itself are
+all made from that entry. A tool that is a verb turns its arguments into the verb's words and
+calls the function the command line calls. For that the verbs had to stop printing. Each one
+now writes what it has to say into a string, and its caller decides where the string goes. A
+unit test walks the table and fails when an entry names an option its verb does not have.
+
+Two tools do their own work. `exec` runs the line as `pirca exec` does and then builds an
+answer for a reader with a small context. Long output keeps its first and last lines.
+Standard error gets a marked section. The last line is pirca's. It says how the command
+ended and which paths it changed, the first six by name. A plain shell cannot tell a command
+what it touched. `output` reads a stored stream by lines, from a line on, or only the lines
+that contain a text.
+
+Standard output belongs to the protocol, and one stray `println!` anywhere in the program
+would corrupt it. The server's first act is to take standard output away. It duplicates
+descriptor 1 to a private descriptor that is closed on exec, and points descriptor 1 at
+standard error. After that, only the server's own writer can reach the client.
+
+The client is heard while a command runs. The loop that waits for a command already watched
+the command's pipes, a signal descriptor and a timer. It now also watches a descriptor that
+its caller names, and the server names standard input. A cancellation of the running call
+stops the command as a time limit does, with SIGTERM to everything in the jail and SIGKILL
+two seconds later. The step is recorded as interrupted, with whatever it had changed, and
+the call gets no answer, which is what the protocol asks for. A ping is answered when it
+arrives. Any other request waits its turn, and a cancellation that names a waiting request
+removes it.
+
+The end of the input is not a reason to stop a command. A client that closes its end is done
+asking, and it may still be reading. `printf '...' | pirca mcp` has to print every answer.
+A client that wants the server gone sends SIGTERM. pirca reads that signal through a
+descriptor while a command runs, so it stops the command, records the step, answers the
+call and then exits with status 143.
+
+By default the server offers no tool that ends the workspace. The agent proposes, and a
+person commits from a terminal. `--allow-commit` adds `commit` and `discard` for an operator
+who wants the agent to land its own work.
+
+The protocol lets a tool carry hints about what it can change, and a client may ask a person
+before it calls a tool that can destroy something. `exec` says that it destroys nothing and
+reaches nothing outside, because a command changes the workspace only and every change there
+can be taken back. It says the opposite as soon as the workspace's policy shares a directory
+for real or gives commands the host's network.
+
+The server speaks the four revisions of the protocol from 2024-11-05 to 2025-11-25, and it
+offers tools only. Two reference clients have talked to it, the Python SDK at version 1.30.0
+and the TypeScript SDK at 1.32.2. Both check every answer against their own schemas. The
+scripts are `probes/mcp_client.py` and `probes/mcp_client.mjs`. Measured on the development
+machine, nine of nine checks and seven of seven pass. One of them takes a running call back
+through an abort signal after 1.5 seconds, and the next call is answered 1.5 seconds after
+the first began.
+
+One line with a batch of messages is refused. The 2025-03-26 revision allowed batches and the
+next revision removed them. The message schema of the TypeScript SDK has no batch in it, so
+that client cannot send one.
+
+### A workspace that was opened for nothing is closed again
+
+`run`, `exec`, the shell and the MCP server open a workspace when a command needs one. The
+command can then fail to run at all, for example because the program does not exist or the
+head named has never been made. That used to leave an empty workspace behind, which a person
+found later with `pirca ls` and had to discard. The caller that opened a workspace now closes
+it again when its first command could not run. The check is made under the journal lock with
+every head held, so a workspace in which a step has landed in the meantime stays.
+
+### A request for the policy a workspace already has is not a new request
+
+A workspace's policy is fixed when it opens. pirca used to refuse any later command that
+named a policy option, even one that named exactly what the workspace had. The MCP server
+made that visible, because it passes the operator's options on every call. A request is now
+refused only when it asks for something the open workspace does not give.
+
 ### One binary crate
 
 The code started as a library with a thin binary. It is now a binary only. A library exports
@@ -504,6 +599,13 @@ dead code is a warning the day it dies.
   width can stay on screen above it.
 - On a terminal that cannot be drawn on, with `TERM=dumb`, lines are read without the editor,
   and Ctrl-C at the prompt ends the shell. The workspace stays open.
+- No agent has driven the MCP server through a product yet. Two client libraries have. Whether
+  a model reads the tool descriptions the way they are meant is not verified.
+- The MCP server acts on one head. An agent cannot fork a second line of work through it.
+- A command can print a line that looks like one of pirca's own. Only the last line of an
+  answer to `exec` is certain to be pirca's.
+- A command's output reaches the agent only when the command ends. The protocol has progress
+  notifications that could carry it earlier, and pirca does not send them.
 - The wrapper of a shell line needs `env -0`, which GNU coreutils and busybox have. Only bash
   has been run as the shell of a line. dash has not.
 - The root directory can be edited by its owner while a workspace is open. overlayfs leaves the
@@ -512,5 +614,5 @@ dead code is a warning the day it dies.
 
 ## Next implementation step
 
-The MCP server. It is thin: every tool calls a function that a verb of the command line
-already calls.
+`race`. It runs several attempts from the same state, each on a head of its own, and keeps
+the one that passes a judge. It needs the scheduler with its slot files and load gate first.

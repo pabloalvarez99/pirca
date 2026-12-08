@@ -43,10 +43,10 @@ pub fn open(store: &Store, root: &Path, request: &policy::Request) -> Result<Wor
     Ok(workspace)
 }
 
-/// The workspace covering `dir`, opened with default policy if there is none yet.
+/// The workspace covering `dir`, opened as the request says if there is none yet.
 ///
-/// When one is already open, its policy stands. A request that asks for something else is
-/// refused instead of being silently ignored.
+/// When one is already open, its policy stands. A request that asks for something it does
+/// not give is refused instead of being silently ignored.
 pub fn find_or_open(store: &Store, dir: &Path, root: Option<&Path>, request: &policy::Request) -> Result<(Workspace, bool)> {
     let dir = dir.canonicalize().context(|| format!("resolving {}", dir.display()))?;
     let start = match root {
@@ -57,7 +57,8 @@ pub fn find_or_open(store: &Store, dir: &Path, root: Option<&Path>, request: &po
         if root.is_some() && workspace.root != start {
             return Err(Error::new(Kind::Refused, format!("a workspace is already open on {}, and workspaces cannot be nested. Commit or discard it first.", workspace.root.display())));
         }
-        if !request.is_default() {
+        let opened = workspace.load()?.opened;
+        if !policy::covers(&opened.policy, &opened.env, &workspace.root, request)? {
             return Err(Error::new(
                 Kind::Refused,
                 format!("a workspace is already open on {} and its policy was fixed when it opened. See it with `pirca policy`. Commit or discard it to open one with other settings.", workspace.root.display()),
@@ -118,6 +119,21 @@ pub fn discard(workspace: &Workspace) -> Result<usize> {
     })?;
     workspace.archive()?;
     Ok(tree.nodes.len() - 1)
+}
+
+/// Ends a workspace that has no step, and says whether it did. A caller that opened a
+/// workspace for a command which then could not run uses this, so that no empty workspace
+/// is left for someone to find and wonder about. A workspace that has a step by now, or
+/// that someone is running a command in, stays.
+pub fn drop_unused(workspace: &Workspace) -> bool {
+    let dropped = transact_alone(workspace, "discard", |tree| {
+        require_open(tree)?;
+        match tree.nodes.len() {
+            1 => Ok((vec![Event::Discarded], ())),
+            _ => Err(Error::new(Kind::Refused, "the workspace has steps")),
+        }
+    });
+    dropped.is_ok() && workspace.archive().is_ok()
 }
 
 /// Checks that every layer of a state is still on disk. pirca does not flush layers, so a

@@ -10,6 +10,7 @@ mod error;
 mod hash;
 mod jail;
 mod json;
+mod mcp;
 mod ops;
 mod policy;
 mod shell;

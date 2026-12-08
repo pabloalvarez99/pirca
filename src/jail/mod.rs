@@ -21,7 +21,7 @@ mod seccomp;
 use crate::error::{Error, Kind, Result};
 use crate::sys;
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -111,17 +111,26 @@ pub enum Stdio {
     Capture,
 }
 
-/// Receives the output of a captured command as it arrives.
+/// Receives the output of a captured command as it arrives, and can call the command off.
 pub trait Sink {
     fn stdout(&mut self, bytes: &[u8]);
     fn stderr(&mut self, bytes: &[u8]);
 
-    /// True once nobody is listening any more, for example because the pipe that pirca was
-    /// writing to closed. The command is then stopped, as a shell stops the left side of a
-    /// pipeline when the right side ends.
-    fn gone(&self) -> bool {
-        false
+    /// Whether the command should stop because whoever wanted its output no longer does,
+    /// and the signal that says why. A pipe that pirca was writing to has closed, for
+    /// example. A shell stops the left side of a pipeline the same way when the right side
+    /// ends, with SIGPIPE.
+    fn called_off(&self) -> Option<i32> {
+        None
     }
+
+    /// A descriptor to watch while the command runs. When it can be read, `listen` is
+    /// called, and `called_off` is asked again.
+    fn listens_on(&self) -> Option<RawFd> {
+        None
+    }
+
+    fn listen(&mut self) {}
 }
 
 /// A sink for callers that inherit the terminal and so capture nothing.
@@ -282,7 +291,8 @@ impl Watch {
     fn until_exit(&mut self, pidfd: &OwnedFd, signals: &OwnedFd, streams: &[Option<OwnedFd>; 4], sink: &mut dyn Sink) -> Result<(sys::WaitStatus, sys::Rusage)> {
         const PIDFD: usize = 4;
         const SIGNALS: usize = 5;
-        let mut fds = [sys::PollFd::readable(-1); 6];
+        const SINK: usize = 6;
+        let mut fds = [sys::PollFd::readable(-1); 7];
         for (slot, stream) in fds.iter_mut().zip(streams) {
             if let Some(stream) = stream {
                 sys::set_nonblocking(stream.as_fd(), true)?;
@@ -312,6 +322,8 @@ impl Watch {
             }
             let wake = [self.deadline.filter(|_| self.forced.is_none()), self.kill_at, drain_until].into_iter().flatten().min();
             let timeout_ms = wake.map_or(-1, |at| at.saturating_duration_since(now).as_millis().min(60_000) as i32 + 1);
+            // Once the jail is gone, nothing the sink hears can change how the command ended.
+            fds[SINK] = sys::PollFd::readable(sink.listens_on().filter(|_| ended.is_none()).unwrap_or(-1));
             sys::poll_fds(&mut fds, timeout_ms)?;
 
             // Signals are looked at before init's report. A signal that was sent before the
@@ -351,8 +363,11 @@ impl Watch {
                     }
                 }
             }
-            if sink.gone() && self.forced.is_none() && ended.is_none() {
-                self.stop(Exit::Interrupted(sys::SIGPIPE), Instant::now());
+            if fds[SINK].is_ready() {
+                sink.listen();
+            }
+            if let Some(signal) = sink.called_off().filter(|_| self.forced.is_none() && ended.is_none()) {
+                self.stop(Exit::Interrupted(signal), Instant::now());
             }
             if fds[PIDFD].is_ready() && ended.is_none() {
                 ended = sys::wait4_pid(self.pid, false)?;

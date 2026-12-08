@@ -104,7 +104,7 @@ impl Paint {
 }
 
 /// A path as `git` writes it in a patch: quoted only when it has to be.
-fn quoted(prefix: &str, path: &Path) -> String {
+pub fn quoted(prefix: &str, path: &Path) -> String {
     let bytes = path.as_os_str().as_bytes();
     let plain = bytes.iter().all(|byte| *byte >= 0x20 && *byte != b'"' && *byte != b'\\' && *byte != 0x7f);
     if plain {

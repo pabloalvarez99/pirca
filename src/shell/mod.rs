@@ -252,6 +252,7 @@ impl Session<'_> {
             cwd: None,
             caller_dir: Some(self.options.caller_dir.clone()),
             io: self.io,
+            caller: None,
             timeout: self.options.timeout,
             atomic: false,
         };
@@ -291,7 +292,10 @@ impl Session<'_> {
             _ => {
                 let Some((tree, at)) = self.state()? else { return Ok(After::Leave(self.last)) };
                 let dir = self.dir(&tree, at);
-                self.last = cli::call_within(&Within { workspace: self.workspace, dir: &dir, head: &self.head }, &words)?;
+                let mut said = String::new();
+                let called = cli::call_within(&Within { workspace: self.workspace, dir: &dir, head: &self.head }, &words, &mut said);
+                print!("{said}");
+                self.last = called?;
                 if matches!(name.as_str(), "commit" | "discard") && self.last == 0 {
                     self.ended = true;
                     return Ok(After::Leave(0));
@@ -312,8 +316,8 @@ impl Session<'_> {
         let root = self.workspace.root.display();
         match tree.nodes.len() - 1 {
             0 if self.options.opened => {
-                if ops::discard(self.workspace).is_ok() {
-                    eprintln!("pirca: nothing ran, so the workspace on {root} was closed.");
+                if ops::drop_unused(self.workspace) {
+                    eprintln!("pirca: nothing ran, so the workspace on {root} was closed again.");
                 }
             }
             steps => eprintln!("pirca: the workspace on {root} stays open, with {}. `pirca commit` writes its changes to the directory, `pirca discard` drops them.", show::count(steps as u64, "step", "steps")),

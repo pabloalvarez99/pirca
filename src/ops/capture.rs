@@ -7,8 +7,9 @@
 use crate::error::{Context, Result};
 use crate::jail::Sink;
 use crate::show;
+use crate::sys;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The most bytes of one stream that are stored. A command can print without end, and what
@@ -31,9 +32,26 @@ impl Channel {
     }
 }
 
+/// Who is told that output was left out, which decides how they are told to get the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// Someone at the command line, who has `pirca output`.
+    CommandLine,
+    /// An agent, which has the `output` tool.
+    Agent,
+}
+
 /// Where the output of step output `id` is kept.
 pub fn path(out_dir: &Path, id: &str, channel: Channel) -> PathBuf {
     out_dir.join(format!("{id}.{}", channel.name()))
+}
+
+/// One stream of a step that has ended, from what the journal says about it: the name of
+/// its output and how many bytes the command wrote.
+pub fn recorded(out_dir: &Path, id: &str, channel: Channel, total: u64) -> io::Result<Stream> {
+    let path = path(out_dir, id, channel);
+    let stored = fs::metadata(&path)?.len();
+    Ok(Stream { path, channel, stored, total })
 }
 
 struct Writer {
@@ -82,7 +100,7 @@ impl Recorder {
     }
 
     pub fn finish(self) -> Captured {
-        let stream = |writer: &Writer, channel| Stream { path: path(&self.out_dir, &self.id, channel), stored: writer.stored, total: writer.total };
+        let stream = |writer: &Writer, channel| Stream { path: path(&self.out_dir, &self.id, channel), channel, stored: writer.stored, total: writer.total };
         Captured { stdout: stream(&self.stdout, Channel::Stdout), stderr: stream(&self.stderr, Channel::Stderr), id: self.id }
     }
 
@@ -104,8 +122,8 @@ impl Sink for Recorder {
         self.pass_on(bytes, io::stderr().lock());
     }
 
-    fn gone(&self) -> bool {
-        self.gone
+    fn called_off(&self) -> Option<i32> {
+        self.gone.then_some(sys::SIGPIPE)
     }
 }
 
@@ -121,6 +139,7 @@ pub struct Captured {
 #[derive(Clone, Debug)]
 pub struct Stream {
     pub path: PathBuf,
+    pub channel: Channel,
     /// How many bytes are in the file.
     pub stored: u64,
     /// How many bytes the command wrote.
@@ -138,8 +157,9 @@ pub struct Bounded {
 impl Stream {
     /// At most about `limit` bytes of the output as text. All of it when it fits. Otherwise
     /// its beginning and its end, cut at line breaks where there are any, around one line that
-    /// says how much is missing and how to see it. `step` is the step to name in that line.
-    pub fn bounded(&self, limit: usize, step: usize) -> io::Result<Bounded> {
+    /// says how much is missing and how `reader` can see it. `step` is the step to name in
+    /// that line.
+    pub fn bounded(&self, limit: usize, step: usize, reader: Reader) -> io::Result<Bounded> {
         let mut file = File::open(&self.path)?;
         if self.stored <= limit as u64 {
             let mut bytes = Vec::with_capacity(self.stored as usize);
@@ -149,7 +169,7 @@ impl Stream {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                text.push_str(&missing(self.total - self.stored, self.total, step, true));
+                text.push_str(&self.missing(self.total - self.stored, step, true, reader));
             }
             return Ok(Bounded { text, truncated: self.total > self.stored });
         }
@@ -176,10 +196,102 @@ impl Stream {
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&missing(self.total - shown, self.total, step, self.total > self.stored));
+        text.push_str(&self.missing(self.total - shown, step, self.total > self.stored, reader));
         text.push_str(&String::from_utf8_lossy(&tail[start..]));
         Ok(Bounded { text, truncated: true })
     }
+
+    /// The line that stands in for output that is not shown.
+    fn missing(&self, hidden: u64, step: usize, beyond_store: bool, reader: Reader) -> String {
+        let what = if beyond_store { format!("the first {} of it", show::bytes(STORE_LIMIT)) } else { "all of it".to_string() };
+        let rest = match reader {
+            Reader::CommandLine => format!("`pirca output {step}` prints {what}."),
+            Reader::Agent => format!("The `output` tool reads {what}, by lines: step {step}, stream {}.", self.channel.name()),
+        };
+        format!("[pirca: {} of {} not shown. {rest}]\n", show::bytes(hidden), show::bytes(self.total))
+    }
+
+    /// Reads the lines that `lines` asks for, as many as fit in about `limit` bytes. The
+    /// whole stream is read either way, because the answer says how many lines there are.
+    pub fn excerpt(&self, lines: &Lines, limit: usize) -> io::Result<Excerpt> {
+        let mut reader = BufReader::new(File::open(&self.path)?);
+        let mut excerpt = Excerpt { text: String::new(), shown: None, lines: 0, fitting: 0, cut: None };
+        let (mut line, mut full) = (Vec::new(), false);
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            excerpt.lines += 1;
+            let number = excerpt.lines;
+            if number < lines.first {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line);
+            if lines.containing.is_some_and(|wanted| !text.contains(wanted)) {
+                continue;
+            }
+            excerpt.fitting += 1;
+            let shown = excerpt.shown.map_or(0, |shown| shown.count);
+            full = full || lines.count.is_some_and(|count| shown >= count) || (shown > 0 && excerpt.text.len() + text.len() > limit);
+            if full {
+                continue;
+            }
+            if lines.containing.is_some() {
+                excerpt.text.push_str(&format!("{number}: "));
+            }
+            let room = limit.saturating_sub(excerpt.text.len()).max(1);
+            if text.len() > room {
+                // One line that is longer than everything that may be returned.
+                let end = (0..=room).rev().find(|end| text.is_char_boundary(*end)).unwrap_or(0);
+                excerpt.text.push_str(&text[..end]);
+                excerpt.cut = Some(number);
+                full = true;
+            } else {
+                excerpt.text.push_str(&text);
+            }
+            if !excerpt.text.ends_with('\n') {
+                excerpt.text.push('\n');
+            }
+            excerpt.shown = Some(Shown { first: excerpt.shown.map_or(number, |shown| shown.first), last: number, count: shown + 1 });
+        }
+        Ok(excerpt)
+    }
+}
+
+/// Which lines of a stream to read.
+#[derive(Clone, Copy, Debug)]
+pub struct Lines<'a> {
+    /// The first line to look at, counted from 1.
+    pub first: usize,
+    /// The most lines to return.
+    pub count: Option<usize>,
+    /// Return only the lines that contain this text, each with its number in front.
+    pub containing: Option<&'a str>,
+}
+
+/// The lines of a stream that an excerpt returns: the numbers of the first and of the last,
+/// and how many there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub first: usize,
+    pub last: usize,
+    pub count: usize,
+}
+
+/// Some lines of a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Excerpt {
+    pub text: String,
+    /// Which lines are in `text`, when any are.
+    pub shown: Option<Shown>,
+    /// How many lines the stream has.
+    pub lines: usize,
+    /// How many lines were asked for, returned or not: the ones from `first` on that contain
+    /// the text, or all of them when no text was given.
+    pub fitting: usize,
+    /// The number of a line that was longer than `limit` and is returned without its end.
+    pub cut: Option<usize>,
 }
 
 /// The length of the longest prefix of `bytes` that does not end inside a character.
@@ -190,12 +302,6 @@ fn valid_prefix(bytes: &[u8]) -> usize {
     }
 }
 
-/// The line that stands in for output that is not shown.
-fn missing(hidden: u64, total: u64, step: usize, beyond_store: bool) -> String {
-    let rest = if beyond_store { format!("`pirca output {step}` prints the first {} of it.", show::bytes(STORE_LIMIT)) } else { format!("`pirca output {step}` prints all of it.") };
-    format!("[pirca: {} of {} not shown. {rest}]\n", show::bytes(hidden), show::bytes(total))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,22 +310,22 @@ mod tests {
     fn stream(dir: &TempDir, content: &[u8]) -> Stream {
         let path = dir.path().join("out");
         fs::write(&path, content).unwrap();
-        Stream { path, stored: content.len() as u64, total: content.len() as u64 }
+        Stream { path, channel: Channel::Stdout, stored: content.len() as u64, total: content.len() as u64 }
     }
 
     #[test]
     fn output_that_fits_comes_back_whole() {
         let dir = TempDir::new("capture");
-        let bounded = stream(&dir, b"one\ntwo\n").bounded(100, 3).unwrap();
+        let bounded = stream(&dir, b"one\ntwo\n").bounded(100, 3, Reader::CommandLine).unwrap();
         assert_eq!(bounded, Bounded { text: "one\ntwo\n".into(), truncated: false });
-        assert_eq!(stream(&dir, b"").bounded(100, 3).unwrap().text, "");
+        assert_eq!(stream(&dir, b"").bounded(100, 3, Reader::CommandLine).unwrap().text, "");
     }
 
     #[test]
     fn long_output_keeps_its_first_and_last_lines() {
         let dir = TempDir::new("capture");
         let lines: String = (1..=1000).map(|n| format!("line {n}\n")).collect();
-        let bounded = stream(&dir, lines.as_bytes()).bounded(200, 7).unwrap();
+        let bounded = stream(&dir, lines.as_bytes()).bounded(200, 7, Reader::CommandLine).unwrap();
         assert!(bounded.truncated);
         assert!(bounded.text.starts_with("line 1\nline 2\n"), "{}", bounded.text);
         assert!(bounded.text.ends_with("line 999\nline 1000\n"), "{}", bounded.text);
@@ -236,7 +342,7 @@ mod tests {
         // No line breaks at all, and every character is two bytes long.
         let text = "ñ".repeat(500);
         for limit in [50, 51, 52, 53] {
-            let bounded = stream(&dir, text.as_bytes()).bounded(limit, 1).unwrap();
+            let bounded = stream(&dir, text.as_bytes()).bounded(limit, 1, Reader::CommandLine).unwrap();
             assert!(!bounded.text.contains('\u{fffd}'), "limit {limit}: {}", bounded.text);
         }
     }
@@ -246,9 +352,72 @@ mod tests {
         let dir = TempDir::new("capture");
         let mut small = stream(&dir, b"what was stored\n");
         small.total = small.stored + 5_000_000;
-        let bounded = small.bounded(100, 4).unwrap();
+        let bounded = small.bounded(100, 4, Reader::CommandLine).unwrap();
         assert!(bounded.truncated);
         assert_eq!(bounded.text, format!("what was stored\n[pirca: 5.0 MB of 5.0 MB not shown. `pirca output 4` prints the first {} of it.]\n", show::bytes(STORE_LIMIT)));
+    }
+
+    #[test]
+    fn an_agent_is_told_which_tool_reads_the_rest() {
+        let dir = TempDir::new("capture");
+        let lines: String = (1..=1000).map(|n| format!("line {n}\n")).collect();
+        let mut long = stream(&dir, lines.as_bytes());
+        long.channel = Channel::Stderr;
+        let bounded = long.bounded(200, 7, Reader::Agent).unwrap();
+        let note = bounded.text.lines().find(|line| line.starts_with("[pirca:")).unwrap();
+        assert!(note.ends_with("The `output` tool reads all of it, by lines: step 7, stream stderr.]"), "{note}");
+    }
+
+    fn numbered(dir: &TempDir, count: usize) -> Stream {
+        let lines: String = (1..=count).map(|n| format!("line {n}\n")).collect();
+        stream(dir, lines.as_bytes())
+    }
+
+    #[test]
+    fn an_excerpt_is_the_lines_asked_for_and_says_how_many_there_are() {
+        let dir = TempDir::new("capture");
+        let stream = numbered(&dir, 50);
+        let excerpt = stream.excerpt(&Lines { first: 10, count: Some(3), containing: None }, 1000).unwrap();
+        assert_eq!(excerpt, Excerpt { text: "line 10\nline 11\nline 12\n".into(), shown: Some(Shown { first: 10, last: 12, count: 3 }), lines: 50, fitting: 41, cut: None });
+
+        let past_the_end = stream.excerpt(&Lines { first: 51, count: None, containing: None }, 1000).unwrap();
+        assert_eq!(past_the_end, Excerpt { text: String::new(), shown: None, lines: 50, fitting: 0, cut: None });
+    }
+
+    #[test]
+    fn an_excerpt_stops_at_a_whole_line_when_the_budget_is_spent() {
+        let dir = TempDir::new("capture");
+        let excerpt = numbered(&dir, 50).excerpt(&Lines { first: 1, count: None, containing: None }, 20).unwrap();
+        assert_eq!(excerpt.text, "line 1\nline 2\n");
+        assert_eq!(excerpt.shown, Some(Shown { first: 1, last: 2, count: 2 }));
+        assert_eq!((excerpt.lines, excerpt.fitting), (50, 50));
+    }
+
+    #[test]
+    fn an_excerpt_can_keep_only_the_lines_that_contain_a_text() {
+        let dir = TempDir::new("capture");
+        let excerpt = numbered(&dir, 50).excerpt(&Lines { first: 1, count: Some(2), containing: Some("7") }, 1000).unwrap();
+        assert_eq!(excerpt.text, "7: line 7\n17: line 17\n");
+        assert_eq!(excerpt.shown, Some(Shown { first: 7, last: 17, count: 2 }));
+        // 7, 17, 27, 37 and 47.
+        assert_eq!((excerpt.lines, excerpt.fitting), (50, 5));
+    }
+
+    #[test]
+    fn a_line_longer_than_the_budget_comes_back_without_its_end() {
+        let dir = TempDir::new("capture");
+        let content = format!("{}\nshort\n", "ñ".repeat(400));
+        let excerpt = stream(&dir, content.as_bytes()).excerpt(&Lines { first: 1, count: None, containing: None }, 101).unwrap();
+        assert_eq!(excerpt.text, format!("{}\n", "ñ".repeat(50)));
+        assert_eq!((excerpt.cut, excerpt.shown), (Some(1), Some(Shown { first: 1, last: 1, count: 1 })));
+        assert_eq!(excerpt.lines, 2);
+    }
+
+    #[test]
+    fn the_last_line_of_an_excerpt_ends_even_when_the_stream_does_not() {
+        let dir = TempDir::new("capture");
+        let excerpt = stream(&dir, b"one\ntwo").excerpt(&Lines { first: 2, count: None, containing: None }, 100).unwrap();
+        assert_eq!((excerpt.text.as_str(), excerpt.lines), ("two\n", 2));
     }
 
     #[test]
@@ -258,7 +427,7 @@ mod tests {
         recorder.stdout(b"to out\n");
         recorder.stderr(b"to err\n");
         recorder.stdout(b"more\n");
-        assert!(!recorder.gone());
+        assert_eq!(recorder.called_off(), None);
         let captured = recorder.finish();
         assert_eq!((captured.stdout.total, captured.stderr.total), (12, 7));
         assert_eq!(fs::read_to_string(path(dir.path(), "abc", Channel::Stdout)).unwrap(), "to out\nmore\n");

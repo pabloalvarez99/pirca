@@ -15,7 +15,7 @@
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -376,6 +376,18 @@ pub fn dup_above(fd: BorrowedFd, min: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: the command takes one integer argument and returns a new descriptor we then own.
     let new = cvt(unsafe { fcntl(fd.as_raw_fd(), F_DUPFD_CLOEXEC, min) })?;
     Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// Takes standard output away from the rest of the program. Returns a descriptor for where
+/// it led, closed on exec, and makes descriptor 1 lead where standard error leads.
+///
+/// A server that speaks a protocol on standard output calls this first. After it, a stray
+/// `println!` anywhere in the program lands in the log, and cannot corrupt the protocol.
+pub fn take_stdout() -> io::Result<OwnedFd> {
+    let taken = dup_above(io::stdout().as_fd(), 3)?;
+    // SAFETY: both descriptors are open, and `dup3` takes no pointers.
+    cvt(unsafe { dup3(2, 1, 0) })?;
+    Ok(taken)
 }
 
 /// Rebuilds the descriptor table of a freshly forked child.

@@ -136,6 +136,20 @@ pub fn resolve(root: &Path, request: &Request) -> Result<(Policy, Vec<(String, S
     Ok((policy, env))
 }
 
+/// Whether a workspace that is already open, with this policy and this starting environment,
+/// gives everything `request` asks for. Its policy was fixed when it opened, so it cannot be
+/// given more. A request for what it already has is met.
+pub fn covers(policy: &Policy, env: &[(String, String)], root: &Path, request: &Request) -> Result<bool> {
+    if request.is_default() {
+        return Ok(true);
+    }
+    let (asked, asked_env) = resolve(root, request)?;
+    let has = |held: &[String], wanted: &[String]| wanted.iter().all(|path| held.contains(path));
+    let value = |env: &[(String, String)], name: &str| env.iter().find(|(held, _)| held == name).map(|(_, value)| value.clone());
+    let same_variables = request.env.iter().map(|item| item.split_once('=').map_or(item.as_str(), |(name, _)| name)).all(|name| value(&asked_env, name) == value(env, name));
+    Ok((asked.network == Network::Isolated || policy.network == Network::Host) && has(&policy.read_only, &asked.read_only) && has(&policy.shared, &asked.shared) && has(&policy.masked, &asked.masked) && same_variables)
+}
+
 /// The host directories a step needs, all owned by the workspace except `root`.
 pub struct Dirs<'a> {
     pub root: &'a Path,

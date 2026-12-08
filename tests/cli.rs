@@ -352,6 +352,50 @@ fn a_workspace_cannot_be_opened_inside_another() {
 }
 
 #[test]
+fn a_workspace_opened_for_a_command_that_could_not_run_is_closed_again() {
+    let sandbox = Sandbox::new("unused");
+    // The first command of a workspace opens it. This one does not exist, so nothing ran,
+    // and an empty workspace that nobody asked for is not left behind.
+    let said = sandbox.fails(&["run", "--root", ".", "--", "no-such-program-anywhere"], 127);
+    assert!(said.contains("command not found") && said.contains(&format!("pirca: nothing ran, so the workspace on {} was closed again.", sandbox.root.display())), "{said}");
+    assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"));
+    let refused = sandbox.fails(&["exec", "--root", ".", "--head", "nowhere", "true"], 2);
+    assert!(refused.contains("closed again"), "{refused}");
+    assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"));
+
+    // A workspace that has a step is someone's work, and stays whatever fails in it later.
+    sandbox.step_ok("echo kept > kept.txt");
+    let said = sandbox.fails(&["run", "--", "no-such-program-anywhere"], 127);
+    assert!(!said.contains("closed again"), "{said}");
+    assert_eq!(sandbox.ok(&["diff", "--summary"]), "A kept.txt  5 B\n");
+}
+
+#[test]
+fn a_command_may_ask_again_for_what_the_open_workspace_gives_and_not_for_more() {
+    let sandbox = Sandbox::new("policy-again");
+    let extra = sandbox.beside("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(extra.join("data.txt"), "from outside\n").unwrap();
+    let extra = extra.to_str().unwrap();
+    let read = format!("echo $GREETING; cat {extra}/data.txt");
+
+    let opened = sandbox.ok(&["run", "--root", ".", "--ro", extra, "--env", "GREETING=hola", "--", "sh", "-c", &read]);
+    assert_eq!(opened, "hola\nfrom outside\n");
+    // The policy was fixed when the workspace opened. Asking for the same again, or for a
+    // part of it, or for nothing, changes nothing and is not refused.
+    assert_eq!(sandbox.ok(&["run", "--ro", extra, "--env", "GREETING=hola", "--", "sh", "-c", &read]), opened);
+    assert_eq!(sandbox.ok(&["run", "--env", "GREETING=hola", "--", "sh", "-c", &read]), opened);
+    assert_eq!(sandbox.ok(&["run", "--", "sh", "-c", &read]), opened);
+
+    // Asking for something it does not give is refused, and the command does not run.
+    for more in [["--net", "host"], ["--env", "GREETING=adios"], ["--share", extra], ["--mask", "/etc/hostname"]] {
+        let refused = sandbox.fails(&["run", more[0], more[1], "--", "touch", "ran.txt"], 125);
+        assert!(refused.contains("its policy was fixed when it opened"), "{more:?}: {refused}");
+    }
+    assert!(!sandbox.ok(&["diff", "--summary"]).contains("ran.txt"));
+}
+
+#[test]
 fn diff_shows_one_step_or_everything_and_can_be_narrowed_to_a_path() {
     let sandbox = Sandbox::new("diff");
     sandbox.write("src/a.rs", "one\ntwo\nthree\n");

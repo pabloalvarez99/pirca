@@ -1,15 +1,16 @@
 //! Running one command as one step.
 
-use super::capture::{Captured, Recorder};
+use super::capture::{Captured, Reader, Recorder};
 use super::require_open;
 use crate::error::{Context, Error, Kind, Result};
-use crate::jail::{self, Exec, Exit, NoSink, Stdio, Usage};
+use crate::jail::{self, Exec, Exit, NoSink, Sink, Stdio, Usage};
 use crate::json::Json;
 use crate::policy::{self, Dirs, Scratch};
 use crate::store::journal::{exit_to_json, Event, LayerRef, Output, Program, ShellState, Step};
 use crate::store::tree::Tree;
 use crate::store::{layer, random_name, Workspace};
 use crate::sys;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +24,19 @@ pub enum Io {
     Recorded { echo: bool },
 }
 
-pub struct StepRequest {
+/// Whoever asked for a recorded command, when they can call it off while it runs.
+pub trait Caller {
+    /// A descriptor that can be read when the caller has something to say, while there is
+    /// one. It must stop being named once reading it would never block again, for example
+    /// at its end, or the wait for the command would spin.
+    fn speaks_on(&self) -> Option<RawFd>;
+    /// Takes in what the caller has said. Called only when the descriptor can be read.
+    fn hear(&mut self);
+    /// Whether the caller has called the command off, and the signal that says why.
+    fn called_off(&self) -> Option<i32>;
+}
+
+pub struct StepRequest<'a> {
     pub head: String,
     pub program: Program,
     /// Where the command starts. `None` means where the head's shell is.
@@ -31,9 +44,39 @@ pub struct StepRequest {
     /// Where the caller is, for a shell line. See [`shell_dir`].
     pub caller_dir: Option<PathBuf>,
     pub io: Io,
+    /// Who can call a recorded command off. A command at a terminal is called off there.
+    pub caller: Option<&'a mut dyn Caller>,
     pub timeout: Option<Duration>,
     /// Keep nothing the command changed unless it exits with status 0.
     pub atomic: bool,
+}
+
+/// Records a command's output and listens to the one who asked for it.
+struct Attended<'a> {
+    recorder: &'a mut Recorder,
+    caller: &'a mut dyn Caller,
+}
+
+impl Sink for Attended<'_> {
+    fn stdout(&mut self, bytes: &[u8]) {
+        self.recorder.stdout(bytes);
+    }
+
+    fn stderr(&mut self, bytes: &[u8]) {
+        self.recorder.stderr(bytes);
+    }
+
+    fn called_off(&self) -> Option<i32> {
+        self.caller.called_off().or(self.recorder.called_off())
+    }
+
+    fn listens_on(&self) -> Option<RawFd> {
+        self.caller.speaks_on()
+    }
+
+    fn listen(&mut self) {
+        self.caller.hear();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +90,8 @@ pub struct StepReport {
     pub rolled_back: bool,
     /// What the command printed, when the request asked to record it.
     pub output: Option<Captured>,
+    /// The directory the command started in.
+    pub started_in: String,
     /// The directory the head's shell is in after this step.
     pub cwd: String,
 }
@@ -59,7 +104,7 @@ impl StepReport {
         let mut truncated = false;
         if let Some(captured) = &self.output {
             for (name, stream) in [("stdout", &captured.stdout), ("stderr", &captured.stderr)] {
-                let bounded = stream.bounded(max_output, self.number).context(|| format!("reading {}", stream.path.display()))?;
+                let bounded = stream.bounded(max_output, self.number, Reader::CommandLine).context(|| format!("reading {}", stream.path.display()))?;
                 truncated |= bounded.truncated;
                 fields.push((name, bounded.text.into()));
             }
@@ -172,31 +217,39 @@ pub(crate) fn tick_after(entered: u64) -> u64 {
 ///
 /// If the jail cannot be built the command never runs and nothing is recorded.
 pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
+    let StepRequest { head, program, cwd: start_dir, caller_dir, io, caller, timeout, atomic } = request;
+    let words = match &program {
+        Program::Shell(line) => std::slice::from_ref(line),
+        Program::Argv(argv) => argv.as_slice(),
+    };
+    if words.iter().any(|word| word.contains('\0')) {
+        return Err(Error::new(Kind::Usage, "the command holds a NUL character, and no program can be given one in its arguments"));
+    }
     let entered = precise_clock_us();
-    let display = request.program.display();
-    let _lock = workspace.lock_head(&request.head, &display)?;
+    let display = program.display();
+    let _lock = workspace.lock_head(&head, &display)?;
     let tree = workspace.load()?;
     require_open(&tree)?;
-    let at = tree.head(&request.head)?;
+    let at = tree.head(&head)?;
     let parent = tree.nodes[at].id;
     super::require_layers(workspace, &tree, at)?;
     let chain: Vec<String> = tree.chain(at).iter().map(|layer| layer.id.clone()).collect();
     let shell = tree.shell(at);
-    let cwd = request.cwd.clone().unwrap_or_else(|| shell_dir(&tree, at, &workspace.root, request.caller_dir.as_deref()));
+    let cwd = start_dir.unwrap_or_else(|| shell_dir(&tree, at, &workspace.root, caller_dir.as_deref()));
     let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
 
     let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir());
     let mut upper = PathBuf::new();
     let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, home: &home, tmp: &tmp }, &chain, &mut |scratch| match scratch {
         Scratch::Root => {
-            let dir = workspace.scratch(&request.head, "root", false)?;
+            let dir = workspace.scratch(&head, "root", false)?;
             upper = dir.join("upper");
             Ok(dir)
         }
-        Scratch::Toolchain(index) => workspace.scratch(&request.head, &format!("tool-{index}"), true),
+        Scratch::Toolchain(index) => workspace.scratch(&head, &format!("tool-{index}"), true),
     })?;
 
-    let (stdio, mut recorder) = match request.io {
+    let (stdio, mut recorder) = match io {
         Io::Terminal => (Stdio::Inherit, None),
         Io::Recorded { echo } => (Stdio::Capture, Some(Recorder::create(&workspace.out_dir(), &random_name(8)?, echo)?)),
     };
@@ -208,17 +261,18 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     env.push(("TERM".into(), term));
     // A shell line starts in the root and changes directory itself, so that a directory that
     // no longer exists is something the shell reports and not a jail that cannot be built.
-    let (argv, start_in, is_shell) = match &request.program {
+    let (argv, start_in, is_shell) = match &program {
         Program::Shell(line) => (vec![shell_program().to_string(), "-c".into(), SHELL_WRAPPER.into(), "pirca".into(), line.clone(), cwd_text.clone()], workspace.root.clone(), true),
         Program::Argv(argv) => (argv.clone(), cwd.clone(), false),
     };
-    let exec = Exec { argv, env, cwd: start_in, stdio, side_channel: is_shell, timeout: request.timeout };
+    let exec = Exec { argv, env, cwd: start_in, stdio, side_channel: is_shell, timeout };
     let started_us = tick_after(entered);
-    let outcome = match &mut recorder {
-        Some(recorder) => jail::run(&spec, &exec, recorder),
-        None => jail::run(&spec, &exec, &mut NoSink),
+    let outcome = match (&mut recorder, caller) {
+        (Some(recorder), Some(caller)) => jail::run(&spec, &exec, &mut Attended { recorder, caller }),
+        (Some(recorder), None) => jail::run(&spec, &exec, recorder),
+        (None, _) => jail::run(&spec, &exec, &mut NoSink),
     };
-    workspace.tidy(&request.head);
+    workspace.tidy(&head);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -232,7 +286,7 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     let output = recorder.map(Recorder::finish);
 
     let sealed = layer::seal(&upper)?;
-    let keep = !request.atomic || outcome.exit.succeeded();
+    let keep = !atomic || outcome.exit.succeeded();
     let layer = match &sealed {
         Some(manifest) if keep => Some(workspace.adopt_layer(&upper, manifest)?),
         _ => None,
@@ -242,7 +296,7 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     let new_shell = if is_shell { parse_shell_state(&outcome.side_channel).filter(|state| *state != shell) } else { None };
     let ends_in = new_shell.as_ref().map_or(shell.cwd.clone(), |state| state.cwd.clone());
     let recorded = output.as_ref().map(|captured| Output { id: captured.id.clone(), stdout_bytes: captured.stdout.total, stderr_bytes: captured.stderr.total });
-    let step = Step { head: request.head.clone(), parent, program: request.program, cwd: cwd_text, started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: recorded };
+    let step = Step { head: head.clone(), parent, program, cwd: cwd_text.clone(), started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: recorded };
     let (tree, ()) = workspace.transact(|tree| {
         // The head lock is held, so nothing else can have moved this head. Checking costs
         // nothing and turns a broken assumption into an error instead of a wrong journal.
@@ -251,8 +305,8 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
         }
         Ok((vec![Event::Stepped(step)], ()))
     })?;
-    let number = tree.head(&request.head)?;
-    Ok(StepReport { number, exit: outcome.exit, usage: outcome.usage, layer, rolled_back, output, cwd: ends_in })
+    let number = tree.head(&head)?;
+    Ok(StepReport { number, exit: outcome.exit, usage: outcome.usage, layer, rolled_back, output, started_in: cwd_text, cwd: ends_in })
 }
 
 #[cfg(test)]
