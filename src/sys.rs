@@ -33,6 +33,7 @@ extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn getuid() -> c_uint;
     fn getgid() -> c_uint;
+    fn unshare(flags: c_int) -> c_int;
     fn setrlimit(resource: c_int, rlim: *const RawRlimit) -> c_int;
     fn getrlimit(resource: c_int, rlim: *mut RawRlimit) -> c_int;
     fn sethostname(name: *const c_char, len: usize) -> c_int;
@@ -286,6 +287,26 @@ pub fn uid() -> u32 {
 pub fn gid() -> u32 {
     // SAFETY: `getgid` cannot fail and takes no arguments.
     unsafe { getgid() }
+}
+
+/// Moves this process into a user namespace of its own, in which the caller's uid and gid are
+/// the only ones that exist.
+///
+/// Inside it the process holds every capability, and the kernel honours them for the files
+/// whose owner and group both exist there, which are the caller's own. pirca can then read a
+/// file of mode 000 and add a name to a read-only directory, as their owner could after a
+/// `chmod`, without changing a mode. Files of other users, and files of a group other than the
+/// caller's own, are as far out of reach as before.
+///
+/// The process must have a single thread.
+pub fn enter_user_namespace() -> io::Result<()> {
+    // Read first. Between `unshare` and the maps, both read as the kernel's overflow id.
+    let (uid, gid) = (uid(), gid());
+    // SAFETY: `unshare` takes no pointers.
+    cvt(unsafe { unshare(CLONE_NEWUSER as c_int) })?;
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+    std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))
 }
 
 const PR_SET_PDEATHSIG: c_int = 1;

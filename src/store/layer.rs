@@ -19,10 +19,10 @@ use crate::hash::{Digest, Hasher};
 use crate::sys;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 const OPAQUE: &str = "user.overlay.opaque";
@@ -60,7 +60,7 @@ impl Entry {
     fn read(path: &Path, name: OsString, meta: &Metadata) -> io::Result<Entry> {
         let file_type = meta.file_type();
         let kind = if file_type.is_dir() {
-            Kind::Dir { opaque: with_access(path, meta, 0o500, || sys::get_xattr(path, OPAQUE))?.is_some_and(|value| value == b"y") }
+            Kind::Dir { opaque: sys::get_xattr(path, OPAQUE)?.is_some_and(|value| value == b"y") }
         } else if file_type.is_file() {
             Kind::File
         } else if file_type.is_symlink() {
@@ -74,20 +74,6 @@ impl Entry {
     }
 }
 
-/// Runs `action` with at least the owner permission bits in `need` on `path`, then puts the
-/// mode back. A command can leave files it cannot read itself, such as a directory with mode
-/// 000. pirca runs as their owner, and the owner can always change the mode.
-pub fn with_access<T>(path: &Path, meta: &Metadata, need: u32, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let mode = meta.mode() & 0o7777;
-    if mode & need == need {
-        return action();
-    }
-    fs::set_permissions(path, Permissions::from_mode(mode | need))?;
-    let result = action();
-    fs::set_permissions(path, Permissions::from_mode(mode))?;
-    result
-}
-
 /// What a layer holds at `path`, or `None` when it says nothing about it.
 pub fn entry(path: &Path) -> io::Result<Option<Entry>> {
     match fs::symlink_metadata(path) {
@@ -99,16 +85,13 @@ pub fn entry(path: &Path) -> io::Result<Option<Entry>> {
 
 /// The entries of one directory of a layer, sorted by name.
 pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
-    let meta = fs::symlink_metadata(dir)?;
-    with_access(dir, &meta, 0o500, || {
-        let mut entries = Vec::new();
-        for item in fs::read_dir(dir)? {
-            let item = item?;
-            entries.push(Entry::read(&item.path(), item.file_name(), &item.metadata()?)?);
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
-    })
+    let mut entries = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        entries.push(Entry::read(&item.path(), item.file_name(), &item.metadata()?)?);
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 /// Marks `path` in a layer as deleted.
@@ -121,23 +104,17 @@ pub fn set_opaque(path: &Path) -> io::Result<()> {
     sys::set_xattr(path, OPAQUE, b"y")
 }
 
-/// Removes a directory tree that a command left behind, whatever modes it set on it.
+/// Removes a file or a directory tree. Nothing there is not an error.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) => Err(error),
     };
-    if !meta.is_dir() {
-        return fs::remove_file(path);
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
-    if meta.mode() & 0o700 != 0o700 {
-        fs::set_permissions(path, Permissions::from_mode(0o700))?;
-    }
-    for item in fs::read_dir(path)? {
-        remove_tree(&item?.path())?;
-    }
-    fs::remove_dir(path)
 }
 
 /// The SHA-256 of everything `source` yields. `buffer` is working space of any size.
@@ -337,9 +314,8 @@ pub fn scan(layer: &Path) -> Result<Manifest> {
 fn walk(root: &Path, strip: bool) -> Result<Manifest> {
     let mut walker = Walker { manifest: Manifest::default(), buffer: vec![0u8; 1 << 20], hashed: HashMap::new(), strip };
     let outcome = (|| {
-        let meta = fs::symlink_metadata(root)?;
         if strip {
-            strip_bookkeeping(root, &meta, false)?;
+            strip_bookkeeping(root, false)?;
         }
         walker.directory(root, Path::new(""))
     })();
@@ -361,16 +337,15 @@ impl Walker {
         for entry in list(dir)? {
             let path = dir.join(&entry.name);
             let relative = relative.join(&entry.name);
-            let meta = fs::symlink_metadata(&path)?;
             let what = match entry.kind {
                 Kind::File => {
                     if self.strip {
-                        strip_bookkeeping(&path, &meta, false)?;
+                        strip_bookkeeping(&path, false)?;
                     }
                     let content = match self.hashed.get(&entry.inode) {
                         Some(content) if entry.links > 1 => *content,
                         _ => {
-                            let content = with_access(&path, &meta, 0o400, || hash(fs::File::open(&path)?, &mut self.buffer))?;
+                            let content = hash(fs::File::open(&path)?, &mut self.buffer)?;
                             if entry.links > 1 {
                                 self.hashed.insert(entry.inode, content);
                             }
@@ -387,12 +362,10 @@ impl Walker {
             let is_dir = matches!(what, What::Dir { .. });
             self.manifest.items.push(Item { path: relative.clone(), mode: entry.mode, what });
             if is_dir {
-                with_access(&path, &meta, 0o700, || {
-                    if self.strip {
-                        strip_bookkeeping(&path, &meta, true)?;
-                    }
-                    self.directory(&path, &relative)
-                })?;
+                if self.strip {
+                    strip_bookkeeping(&path, true)?;
+                }
+                self.directory(&path, &relative)?;
             }
         }
         Ok(())
@@ -400,12 +373,9 @@ impl Walker {
 }
 
 /// Removes the attributes overlayfs left on `path`, except the opaque marker on a directory.
-fn strip_bookkeeping(path: &Path, meta: &Metadata, keep_opaque: bool) -> io::Result<()> {
-    let stale: Vec<String> = sys::list_xattrs(path)?.into_iter().filter(|name| name.starts_with(OVERLAY_PREFIX) && !(keep_opaque && name == OPAQUE)).collect();
-    if stale.is_empty() {
-        return Ok(());
-    }
-    with_access(path, meta, 0o200, || stale.iter().try_for_each(|name| sys::remove_xattr(path, name)))
+fn strip_bookkeeping(path: &Path, keep_opaque: bool) -> io::Result<()> {
+    let stale = sys::list_xattrs(path)?.into_iter().filter(|name| name.starts_with(OVERLAY_PREFIX) && !(keep_opaque && name == OPAQUE));
+    stale.into_iter().try_for_each(|name| sys::remove_xattr(path, &name))
 }
 
 /// Says that a layer on disk is not the one the journal recorded.

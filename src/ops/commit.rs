@@ -114,7 +114,7 @@ fn verify(changes: &[Change], root: &Path) -> Result<()> {
     let mut buffer = vec![0u8; 1 << 20];
     for change in changes {
         let Some(after @ Node { kind: NodeKind::File { content: Some(expected), .. }, .. }) = &change.after else { continue };
-        let found = after.open().and_then(|file| layer::hash(file, &mut buffer)).context(|| format!("reading {}", after.location.display()))?;
+        let found = File::open(&after.location).and_then(|file| layer::hash(file, &mut buffer)).context(|| format!("reading {}", after.location.display()))?;
         if found != *expected {
             return Err(Error::new(
                 Kind::Corrupt,
@@ -123,17 +123,6 @@ fn verify(changes: &[Change], root: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Runs `action`, which adds or removes a name in the directory that holds `path`, with write
-/// access to that directory even when its mode does not grant it.
-fn in_parent<T>(path: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    let meta = fs::symlink_metadata(parent)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is not a directory", parent.display())));
-    }
-    layer::with_access(parent, &meta, 0o300, action)
 }
 
 /// Makes the real directory match the "after" side of every change. Doing it twice gives the
@@ -155,7 +144,7 @@ fn apply(root: &Path, changes: &[Change], temp_name: &str) -> Result<Vec<PathBuf
         if change.after.as_ref().is_some_and(|after| after.kind.is_of(found)) {
             continue;
         }
-        let removed = in_parent(&target, || if found.is_dir() { fs::remove_dir(&target) } else { fs::remove_file(&target) });
+        let removed = if found.is_dir() { fs::remove_dir(&target) } else { fs::remove_file(&target) };
         removed.context(|| format!("removing {}", target.display()))?;
         crash::point("commit-removed", 1);
     }
@@ -167,13 +156,12 @@ fn apply(root: &Path, changes: &[Change], temp_name: &str) -> Result<Vec<PathBuf
         let target = root.join(&change.path);
         let temp = target.with_file_name(temp_name);
         let written = match &after.kind {
-            NodeKind::Dir => match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_dir() => Ok(()),
-                // Created writable. Its own mode is set once its contents are in place.
-                _ => in_parent(&target, || fs::create_dir(&target)).and_then(|()| fs::set_permissions(&target, Permissions::from_mode(after.mode | 0o700))),
+            NodeKind::Dir => match fs::create_dir(&target) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                made => made,
             },
-            NodeKind::File { .. } => in_parent(&target, || {
-                let mut source = after.open()?;
+            NodeKind::File { .. } => (|| {
+                let mut source = File::open(&after.location)?;
                 let mut copy = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temp)?;
                 io::copy(&mut source, &mut copy)?;
                 drop(copy);
@@ -183,18 +171,18 @@ fn apply(root: &Path, changes: &[Change], temp_name: &str) -> Result<Vec<PathBuf
                 let meta = source.metadata()?;
                 sys::set_mtime(&temp, meta.mtime(), meta.mtime_nsec())?;
                 fs::rename(&temp, &target)
-            }),
-            NodeKind::Symlink { target: points_to } => in_parent(&target, || {
+            })(),
+            NodeKind::Symlink { target: points_to } => (|| {
                 match fs::remove_file(&temp) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
                 }
                 symlink(points_to, &temp)?;
                 fs::rename(&temp, &target)
-            }),
+            })(),
             NodeKind::Pipe => match fs::symlink_metadata(&target) {
                 Ok(_) => Ok(()),
-                Err(_) => in_parent(&target, || sys::make_pipe(&target, after.mode)),
+                Err(_) => sys::make_pipe(&target, after.mode),
             },
             NodeKind::Other => {
                 skipped.push(change.path.clone());
@@ -204,8 +192,7 @@ fn apply(root: &Path, changes: &[Change], temp_name: &str) -> Result<Vec<PathBuf
         written.context(|| format!("writing {}", target.display()))?;
     }
 
-    // Last, give directories their modes, children before parents: a directory that ends up
-    // read-only had to be writable until now.
+    // Last, give directories their modes, once what they hold is in place.
     for change in changes.iter().rev() {
         if let Some(Node { kind: NodeKind::Dir, mode, .. }) = &change.after {
             let target = root.join(&change.path);
@@ -266,27 +253,25 @@ mod tests {
 
     #[test]
     fn modes_and_times_survive_a_commit() {
-        // Not checked with `commit_and_check`: once the real directory holds a file its owner
-        // may not read, nothing can show that it equals the layer's.
-        let mut fixture = Fixture::new(&[("run.sh", "#!/bin/sh\n")]);
+        // Modes that shut their owner out need the user namespace the binary works from, so
+        // `tests/cli.rs` covers them.
+        let mut fixture = Fixture::new(&[("run.sh", "#!/bin/sh\n"), ("notes.txt", "old")]);
         fixture.layer(100, |layer| {
             put(&layer.join("run.sh"), "#!/bin/sh\nexit 0\n");
             fs::set_permissions(layer.join("run.sh"), Permissions::from_mode(0o755)).unwrap();
             sys::set_mtime(&layer.join("run.sh"), 1_500_000_000, 123_000_000).unwrap();
-            put(&layer.join("sealed/secret.txt"), "s");
-            fs::set_permissions(layer.join("sealed/secret.txt"), Permissions::from_mode(0o000)).unwrap();
-            fs::set_permissions(layer.join("sealed"), Permissions::from_mode(0o555)).unwrap();
+            put(&layer.join("notes.txt"), "new");
+            fs::set_permissions(layer.join("notes.txt"), Permissions::from_mode(0o444)).unwrap();
+            put(&layer.join("private/key"), "k");
+            fs::set_permissions(layer.join("private/key"), Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(layer.join("private"), Permissions::from_mode(0o700)).unwrap();
         });
-        let changes = fixture.changes();
-        verify(&changes, &fixture.real()).unwrap();
-        apply(&fixture.real(), &changes, ".pirca-test.tmp").unwrap();
-        apply(&fixture.real(), &changes, ".pirca-test.tmp").unwrap();
+        commit_and_check(&fixture);
         let real = fixture.real();
         let script = fs::metadata(real.join("run.sh")).unwrap();
         assert_eq!((script.mode() & 0o7777, script.mtime(), script.mtime_nsec()), (0o755, 1_500_000_000, 123_000_000));
-        assert_eq!(fs::metadata(real.join("sealed")).unwrap().mode() & 0o7777, 0o555);
-        assert_eq!(fs::metadata(real.join("sealed/secret.txt")).unwrap().mode() & 0o7777, 0o000);
-        assert_eq!(fixture.summary(), ["M sealed/secret.txt"], "an unreadable real file counts as different");
+        let mode = |path: &str| fs::metadata(real.join(path)).unwrap().mode() & 0o7777;
+        assert_eq!((mode("notes.txt"), mode("private"), mode("private/key")), (0o444, 0o700, 0o600));
     }
 
     #[test]

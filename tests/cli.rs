@@ -160,7 +160,9 @@ fn an_interrupted_commit_finishes_when_it_is_run_again() {
         sandbox.write("dir/b.txt", "b\n");
         sandbox.write("dir/c.txt", "c\n");
         sandbox.write("gone.txt", "gone\n");
-        sandbox.step_ok("echo A > a.txt; rm -rf dir; echo 'now a file' > dir; rm gone.txt; mkdir -p new/deep; echo n > new/deep/n.txt; echo z > z.txt");
+        // The read-only directory is there for the second run, which writes into it again
+        // after the first run already took its write permission away.
+        sandbox.step_ok("echo A > a.txt; rm -rf dir; echo 'now a file' > dir; rm gone.txt; mkdir -p new/deep; echo n > new/deep/n.txt; echo z > z.txt; mkdir ro; echo r > ro/r.txt; chmod 555 ro");
         let in_jail = sandbox.step_ok(LISTING);
 
         sandbox.crash(&["commit"], point);
@@ -177,6 +179,63 @@ fn an_interrupted_commit_finishes_when_it_is_run_again() {
         assert_eq!(sandbox.outside(&sandbox.root, LISTING), in_jail, "{point}: the real directory is what the jail showed");
         assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"), "{point}");
     }
+}
+
+#[test]
+fn modes_that_shut_out_their_own_owner_are_read_and_written_all_the_same() {
+    let sandbox = Sandbox::new("modes");
+    // Before any step: a read-only directory with a read-only file, and a directory that
+    // nobody may enter.
+    sandbox.write("locked/old.txt", "old\n");
+    sandbox.write("locked/stays.txt", "stays\n");
+    sandbox.write("vault/inner/x.txt", "x\n");
+    sandbox.outside(&sandbox.root, "chmod 444 locked/old.txt && chmod 555 locked && chmod 000 vault/inner && chmod 000 vault");
+
+    // One step builds a tree, lists it, and only then closes it, because the command is shut
+    // out by its own modes like anyone else.
+    let in_jail = sandbox.step_ok(&format!(
+        "set -e
+         mkdir -p closed/deep listable
+         echo hi > closed/deep/f; echo top > closed/g; echo x > listable/h
+         chmod 755 locked; rm locked/old.txt; echo new > locked/old.txt; echo more > locked/added.txt
+         chmod 700 vault vault/inner; rm -r vault
+         {LISTING}
+         chmod 444 locked/old.txt; chmod 555 locked
+         chmod 000 closed/deep/f closed/deep closed; chmod 644 listable"
+    ));
+
+    let summary = sandbox.ok(&["diff", "--summary"]);
+    for line in ["A closed  directory", "A closed/deep/f  3 B", "A listable/h  2 B", "M locked/old.txt  4 B", "A locked/added.txt  5 B", "D vault  directory", "D vault/inner/x.txt  2 B"] {
+        assert!(summary.lines().any(|found| found == line), "{line:?} is missing from:\n{summary}");
+    }
+    let patch = sandbox.ok(&["diff"]);
+    assert!(patch.contains("+++ b/closed/deep/f\n@@ -0,0 +1 @@\n+hi\n"), "{patch}");
+    // Reading the layer left its modes alone.
+    assert_eq!(sandbox.outside(&sandbox.store, "find . -name closed -printf '%m\n'"), "0\n");
+    // The next step sees the modes the last one set.
+    assert_eq!(sandbox.step_ok("stat -c '%a %n' closed listable locked locked/old.txt; ls vault 2>&1 | wc -l"), "0 closed\n644 listable\n555 locked\n444 locked/old.txt\n1\n");
+
+    assert!(sandbox.ok(&["commit"]).starts_with("committed step 2"));
+    assert_eq!(sandbox.outside(&sandbox.root, "stat -c '%a %n' closed listable locked locked/old.txt; ls -d vault 2>&1 | wc -l"), "0 closed\n644 listable\n555 locked\n444 locked/old.txt\n1\n");
+    // Opened up, the real directory holds exactly what the jail listed before it closed it.
+    sandbox.outside(&sandbox.root, "chmod 700 closed && chmod 700 closed/deep && chmod -R u+rwX .");
+    assert_eq!(sandbox.outside(&sandbox.root, LISTING), in_jail);
+    assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"));
+}
+
+#[test]
+fn trees_nobody_may_enter_are_dropped_like_any_other() {
+    let sandbox = Sandbox::new("drop");
+    let closed = "mkdir -p a/b && echo x > a/b/c && chmod 000 a/b && chmod 000 a";
+    // With --atomic, what a failed command wrote is thrown away at once.
+    let failed = sandbox.pirca(&["run", "--root", ".", "--atomic", "--", "sh", "-c", &format!("{closed}; exit 1")]);
+    assert_eq!(failed.status.code(), Some(1), "{}", text(&failed.stderr));
+    sandbox.step_ok(closed);
+    sandbox.step_ok("true");
+    assert!(sandbox.ok(&["undo", "2"]).contains("moved from step 3 to step 1"));
+    sandbox.ok(&["discard"]);
+    assert_eq!(sandbox.outside(&sandbox.store, "ls ws"), "", "nothing of the workspace is left");
+    assert_eq!(sandbox.outside(&sandbox.root, "ls -A"), "");
 }
 
 #[test]

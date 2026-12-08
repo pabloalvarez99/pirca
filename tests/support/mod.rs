@@ -80,8 +80,10 @@ impl Sandbox {
 
     /// Runs a shell script in the jail as one step. The workspace always covers the root:
     /// without `--root`, pirca would pick the git repository these tests are built in.
+    /// The time limit is far above what any test needs. It is there so that a script which
+    /// waits for something that never comes fails its test instead of stopping the suite.
     pub fn step(&self, script: &str) -> Output {
-        self.pirca(&["run", "--root", ".", "--", "sh", "-c", script])
+        self.pirca(&["run", "--root", ".", "--timeout", "300", "--", "sh", "-c", script])
     }
 
     /// Runs a shell script in the jail, requires status 0, and returns its output.
@@ -100,6 +102,11 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // To look at what a failing test left behind, with its workspace still open.
+        if std::env::var_os("PIRCA_TEST_KEEP").is_some() {
+            eprintln!("kept: cd {} && PIRCA_STORE={} HOME={} pirca status", self.root.display(), self.store.display(), self.home.display());
+            return;
+        }
         // A test can leave directories nobody may enter.
         let _ = Command::new("chmod").arg("-R").arg("u+rwx").arg(&self.dir).output();
         let _ = fs::remove_dir_all(&self.dir);

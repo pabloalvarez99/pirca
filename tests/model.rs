@@ -30,6 +30,7 @@ const BINARY: &[&str] = &["\\000\\001\\002binary", "\\377\\376\\000"];
 struct Limits {
     binary: bool,
     pipes: bool,
+    /// Modes other than 644 and 755, on directories too.
     odd_modes: bool,
 }
 
@@ -60,9 +61,18 @@ fn operation(random: &mut Random, limits: Limits) -> String {
     let d = quoted(&dir(random));
     let parent = |path: &str| quoted(path.rsplit_once('/').map_or(".", |(parent, _)| parent));
     let text = content(random, limits);
-    match random.below(if limits.pipes { 15 } else { 14 }) {
-        0..=2 => format!("mkdir -p {}; printf '{text}' > {qa}", parent(&a)),
-        3 => format!("printf '{text}' >> {qa}"),
+    let mut kinds = 14;
+    let mut extra = |allowed: bool| {
+        allowed.then(|| {
+            kinds += 1;
+            kinds - 1
+        })
+    };
+    let (pipe, closed_dir) = (extra(limits.pipes), extra(limits.odd_modes));
+    match random.below(kinds) {
+        // Nothing writes to a named pipe: with no reader, opening one waits forever.
+        0..=2 => format!("mkdir -p {}; [ -p {qa} ] || printf '{text}' > {qa}", parent(&a)),
+        3 => format!("[ -p {qa} ] || printf '{text}' >> {qa}"),
         4 => format!("rm -f {qa}"),
         5 => format!("rm -rf {d}"),
         6 => format!("mkdir -p {d}"),
@@ -70,13 +80,17 @@ fn operation(random: &mut Random, limits: Limits) -> String {
         8 => format!("rm -rf {d}; printf '{text}' > {d}"),
         9 => format!("mv -f {qa} {qb}"),
         10 => format!("ln -sfn {} {qa}", quoted(random.pick(&["a", "d", "../b", "/nowhere"]))),
-        11 => {
-            let modes: &[&str] = if limits.odd_modes { &["644", "600", "755", "444", "400", "700"] } else { &["644", "755"] };
-            format!("chmod {} {qa}", random.pick(modes))
-        }
-        12 => format!("cp -r {d} {qa}"),
+        // With every mode allowed, the path may be a directory that then cannot be entered.
+        // A patch carries no directory modes, so the patch test changes files only.
+        11 if limits.odd_modes => format!("chmod {} {qa}", random.pick(&["644", "600", "755", "444", "400", "700"])),
+        11 => format!("[ -f {qa} ] && chmod {} {qa}", random.pick(&["644", "755"])),
+        12 => format!("[ -p {qa} ] || cp -r {d} {qa}"),
         13 => format!("[ -f {qa} ] && cat {qa} > {qa}.tmp && mv {qa}.tmp {qa}"),
-        _ => format!("mkfifo {qa}"),
+        kind if Some(kind) == pipe => format!("mkfifo {qa}"),
+        // A directory its own owner cannot enter, list or write to, often with files that
+        // earlier lines of the same step put in it.
+        kind if Some(kind) == closed_dir => format!("chmod {} {d}", random.pick(&["000", "644", "500", "300", "755"])),
+        kind => unreachable!("operation {kind} of {kinds}"),
     }
 }
 
@@ -127,10 +141,16 @@ fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
     for seed in seeds(0) {
         let sandbox = Sandbox::new("model");
         let in_jail = random_session(&sandbox, seed, limits, LISTING);
+        // A listing cannot see into a directory that is closed to its owner. So a second one
+        // is made with everything opened up, on a fork, and the head to commit keeps its modes.
+        let opened = format!("chmod -R u+rwX . 2>/dev/null; {LISTING}");
+        sandbox.ok(&["fork", "opened"]);
+        let opened_in_jail = text(&sandbox.pirca(&["run", "--head", "opened", "--", "sh", "-c", &opened]).stdout);
         let summary = sandbox.ok(&["diff", "--summary"]);
         sandbox.ok(&["commit"]);
         let real = sandbox.outside(&sandbox.root, LISTING);
         assert_eq!(in_jail, real, "seed {seed}: the commit wrote something other than what the jail showed. The changes were:\n{summary}");
+        assert_eq!(opened_in_jail, sandbox.outside(&sandbox.root, &opened), "seed {seed}: the same, with every directory opened up. The changes were:\n{summary}");
         assert!(sandbox.ok(&["ls"]).starts_with("no open workspaces"), "seed {seed}: the workspace is gone after the commit");
     }
 }

@@ -86,24 +86,12 @@ impl Node {
         self.kind == NodeKind::Dir
     }
 
-    /// Opens a file for reading. A command can leave a file in a layer that its owner may not
-    /// read. pirca is that owner, and lifts the mode for the length of the call.
-    pub fn open(&self) -> io::Result<File> {
-        match File::open(&self.location) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && self.origin == Origin::Layer => {
-                let meta = fs::symlink_metadata(&self.location)?;
-                layer::with_access(&self.location, &meta, 0o400, || File::open(&self.location))
-            }
-            result => result,
-        }
-    }
-
     /// The hash of a file's content, read from disk when the manifest did not give it.
     /// `None` for anything that is not a file.
     pub fn content(&self) -> io::Result<Option<Digest>> {
         match &self.kind {
             NodeKind::File { content: Some(content), .. } => Ok(Some(*content)),
-            NodeKind::File { content: None, .. } => layer::hash(self.open()?, &mut vec![0u8; 1 << 16]).map(Some),
+            NodeKind::File { content: None, .. } => layer::hash(File::open(&self.location)?, &mut vec![0u8; 1 << 16]).map(Some),
             _ => Ok(None),
         }
     }

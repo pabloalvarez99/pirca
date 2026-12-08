@@ -133,7 +133,8 @@ other module knows where toolchains live or which paths are masked.
 - All `unsafe` is in `sys`. The crate denies it everywhere else.
 - pirca never starts a thread. `jail::run` checks this before it forks, because the child keeps
   running Rust code after the fork.
-- A sealed layer is immutable, so any number of heads and mounts can share it.
+- A sealed layer is immutable, so any number of heads and mounts can share it. That includes
+  its modes. pirca never changes a mode to get at a file.
 - Setup fails closed. If any mount or restriction fails, the command does not run.
 - The journal is validated when it is read. Code past that boundary trusts the folded tree.
 - The on-disk form of a layer (whiteout devices, the opaque attribute) is known to `store::layer`
@@ -192,6 +193,9 @@ public plurality.
   tree, and it would be the wrong baseline, because a step sees edits made after the open.
 - We accept a deny list in the seccomp filter in exchange for running unmodified developer
   tools. The namespaces carry the isolation and the filter removes kernel attack surface.
+- We accept that pirca cannot read a file of yours that belongs to a group other than your own
+  and whose mode shuts you out, in exchange for never changing a mode. A user namespace maps
+  one group. `chmod u+r` in a step is the way through.
 
 ## What building it changed
 
@@ -277,6 +281,38 @@ The jail's home directory and `/tmp` belong to the workspace and persist across 
 they are not versioned. Toolchain directories such as `~/.cargo` appear as overlays whose writes
 stay in the workspace. `undo` does not rewind any of them. Making them transactional would
 multiply the layers per step for state that is cache by nature.
+
+### pirca reaches files through the kernel, not by changing their modes
+
+A command may leave any mode on what it writes. `chmod 000` on a directory shuts out its own
+owner, and pirca runs as that owner. pirca still has to hash that directory's files, compare
+them, copy them out at commit and delete them at discard.
+
+The first answer was to lift the mode, do the work and put the mode back. By the third
+milestone that existed in eight places: sealing, listing, hashing, removing a tree, reading for
+a commit, writing into a read-only directory. Each one handled the file or its parent, and none
+handled a directory further up. A ninth place, the read that feeds `diff`, had no lift at all.
+A long run of the model test stopped on a directory that a step had closed with `chmod 644`.
+That failure was the test's own. Trying the same by hand showed a real one. A step that ran
+`mkdir x; echo hi > x/f; chmod 644 x` left a state that `diff` and `commit` refused with
+"Permission denied". Nothing was written, and the state could not be committed.
+
+The eight places are gone. Before any verb runs, pirca moves into a user namespace of its own,
+where the caller's uid and gid are the only ones. There the kernel honours the capability that
+overrides mode bits, for files whose owner and group both exist in the namespace. Those are the
+caller's own files. Measured on Linux 7.2: a file of mode 000 inside a directory of mode 000 is
+read, and a file is created in that directory, with both modes untouched. `/etc/shadow` stays
+unreadable. So does a file of the caller's that belongs to one of their other groups, which is
+the tradeoff listed above. The jail is built from inside that namespace as before, and its
+command still starts with no capabilities.
+
+This also closed two windows. A sealed layer used to change for an instant while pirca read it,
+and another head could have mounted it in that instant. A commit used to change the mode of a
+real directory to write into it, and a crash at that moment would have left it changed.
+
+The model test now closes directories on purpose, and compares the tree twice: as its modes
+leave it, and opened up. The second listing of the jail's side runs on a fork, so the head that
+is committed keeps its modes.
 
 ### The shell an agent calls lives in the journal
 

@@ -4,6 +4,7 @@
 //! flag is declared in exactly one place.
 
 use crate::error::{Error, Kind, Result};
+use crate::jail;
 use crate::json::Json;
 use crate::ops::capture::{self, Channel};
 use crate::ops::diff::{Counts, Paint, Span};
@@ -14,6 +15,7 @@ use crate::show;
 use crate::store::journal::Program;
 use crate::store::tree::{Status, MAIN};
 use crate::store::{now_ms, Store, Workspace};
+use crate::sys;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -227,7 +229,20 @@ fn dispatch(args: &[String]) -> Result<i32> {
         print!("{}", verb_help(verb));
         return Ok(0);
     }
-    (verb.call)(&Invocation::parse(verb, rest)?)
+    let invocation = Invocation::parse(verb, rest)?;
+    reach_own_files()?;
+    (verb.call)(&invocation)
+}
+
+/// Commands leave files and directories with any mode they like, and some modes shut the
+/// files' own owner out. pirca has to hash, compare, copy and delete them all the same. It
+/// does not change modes to get in. It works from a user namespace of its own, where the
+/// kernel lets it reach the caller's files whatever their modes say. Root already can.
+fn reach_own_files() -> Result<()> {
+    if sys::uid() == 0 {
+        return Ok(());
+    }
+    sys::enter_user_namespace().map_err(|error| jail::namespace_failure("create a user namespace", error))
 }
 
 pub fn help() -> String {

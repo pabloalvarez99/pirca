@@ -214,7 +214,7 @@ pub fn run(spec: &Spec, exec: &Exec, sink: &mut dyn Sink) -> Result<Outcome> {
     let identity = init::Identity { uid: sys::uid(), gid: sys::gid() };
     let flags = NAMESPACES | if spec.network == Network::Isolated { sys::CLONE_NEWNET } else { 0 };
     let started = Instant::now();
-    let forked = sys::clone3(flags).map_err(explain_clone_failure);
+    let forked = sys::clone3(flags).map_err(|error| namespace_failure("create the jail's namespaces", error));
     let (pid, pidfd) = match forked {
         Ok(sys::Fork::Child) => {
             let stdio = [null.map(OwnedFd::from), out_tx.map(OwnedFd::from), err_tx.map(OwnedFd::from)];
@@ -383,17 +383,19 @@ fn require_single_thread() -> Result<()> {
     Ok(())
 }
 
-fn explain_clone_failure(error: std::io::Error) -> Error {
+/// Explains why a user namespace could not be created, which is the one thing pirca cannot
+/// work without. `doing` completes the sentence "cannot ...".
+pub fn namespace_failure(doing: &str, error: std::io::Error) -> Error {
     let hint = match error.raw_os_error() {
         Some(sys::EPERM) | Some(sys::EACCES) => {
             "\nThis machine forbids unprivileged user namespaces, or pirca is already inside a jail.\n\
              On Ubuntu 24.04 and later: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n\
              On Debian and others:      sudo sysctl -w kernel.unprivileged_userns_clone=1"
         }
-        Some(sys::ENOSYS) => "\nThe kernel is too old or filters clone3. pirca needs Linux 5.12 or later.",
+        Some(sys::ENOSYS) => "\nThe kernel is too old or filters the call. pirca needs Linux 5.12 or later.",
         _ => "",
     };
-    Error::new(Kind::Unsupported, format!("cannot create the jail's namespaces: {error}{hint}"))
+    Error::new(Kind::Unsupported, format!("cannot {doing}: {error}{hint}"))
 }
 
 /// Turns init's failure line, `stage<TAB>errno<TAB>detail`, into an error a person can act on.
