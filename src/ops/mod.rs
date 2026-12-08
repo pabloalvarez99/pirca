@@ -9,6 +9,7 @@ pub mod diff;
 pub mod nav;
 pub mod race;
 pub mod step;
+pub mod verify;
 
 use crate::error::{Context, Error, Kind, Result};
 use crate::policy;

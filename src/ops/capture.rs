@@ -155,6 +155,16 @@ pub struct Bounded {
 }
 
 impl Stream {
+    /// How many bytes of what the command wrote were meant to be stored.
+    pub fn expected(&self) -> u64 {
+        self.total.min(STORE_LIMIT)
+    }
+
+    /// Whether the file holds all of that.
+    pub fn is_whole(&self) -> bool {
+        self.stored == self.expected()
+    }
+
     /// At most about `limit` bytes of the output as text. All of it when it fits. Otherwise
     /// its beginning and its end, cut at line breaks where there are any, around one line that
     /// says how much is missing and how `reader` can see it. `step` is the step to name in

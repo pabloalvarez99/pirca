@@ -311,6 +311,71 @@ fn a_file_changed_in_a_layer_behind_pircas_back_stops_the_commit() {
     assert_eq!(sandbox.read("a.txt"), "original\n");
 }
 
+/// The directory of the only workspace in the sandbox's store.
+fn workspace_of(sandbox: &Sandbox) -> std::path::PathBuf {
+    fs::read_dir(sandbox.store.join("ws")).unwrap().next().unwrap().unwrap().path()
+}
+
+#[test]
+fn verify_reads_every_layer_again_and_names_what_is_not_as_it_was() {
+    let sandbox = Sandbox::new("verify");
+    sandbox.write("a.txt", "base\n");
+    sandbox.ok(&["exec", "--root", ".", "echo one > one.txt; echo printed"]);
+    sandbox.ok(&["exec", "mkdir d; echo two > d/two.txt; echo kept > d/kept.txt"]);
+    sandbox.ok(&["exec", "echo three > three.txt"]);
+    let whole = sandbox.ok(&["verify"]);
+    assert!(whole.starts_with("journal  4 records, each holding the hash of the one before\n"), "{whole}");
+    assert!(whole.contains("layers   3 of 3 whole\noutputs  3 of 3 whole\n") && whole.ends_with("Everything is as the journal recorded it.\n"), "{whole}");
+    // The hash it names is the one the last line of the journal ends with.
+    let workspace = workspace_of(&sandbox);
+    let journal = fs::read_to_string(workspace.join("journal")).unwrap();
+    let last = journal.lines().last().unwrap().rsplit("\"hash\":\"").next().unwrap().trim_end_matches("\"}");
+    assert!(last.len() == 64 && whole.contains(&format!("the last one hashes to {last}\n")), "{whole}");
+
+    // A file with other bytes, a file that was not there, a layer that is gone, an output that is gone.
+    for layer in fs::read_dir(workspace.join("layers")).unwrap().map(|layer| layer.unwrap().path()) {
+        if layer.join("d").exists() {
+            fs::write(layer.join("d/two.txt"), "TWO\n").unwrap();
+            fs::write(layer.join("d/extra.txt"), "extra\n").unwrap();
+        }
+        if layer.join("three.txt").exists() {
+            fs::remove_dir_all(&layer).unwrap();
+        }
+    }
+    let printed = fs::read_dir(workspace.join("out")).unwrap().map(|file| file.unwrap().path()).find(|file| fs::read(file).unwrap() == b"printed\n").unwrap();
+    fs::remove_file(printed).unwrap();
+    let output = sandbox.pirca(&["verify"]);
+    let damaged = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{damaged}");
+    assert!(damaged.contains("layers   1 of 3 whole\n"), "{damaged}");
+    assert!(damaged.contains("step 2: layer ") && damaged.contains("           d/two.txt is not what the step wrote\n           d/extra.txt was not there\n"), "{damaged}");
+    assert!(damaged.contains("step 3: layer ") && damaged.contains(" is gone\n"), "{damaged}");
+    assert!(damaged.contains("outputs  2 of 3 whole\n         step 1: its stdout is gone\n"), "{damaged}");
+    assert!(damaged.ends_with("Step 1 is the last one behind main with every layer whole. `pirca goto 1` continues from there.\n"), "{damaged}");
+
+    // The advice holds: from step 1 on, work goes on.
+    sandbox.ok(&["goto", "1"]);
+    assert_eq!(sandbox.step_ok("cat one.txt"), "one\n");
+}
+
+#[test]
+fn a_journal_that_lost_its_last_lines_still_reads_and_only_its_last_hash_tells() {
+    let sandbox = Sandbox::new("cut");
+    sandbox.step_ok("echo one > one.txt");
+    sandbox.step_ok("echo two > two.txt");
+    let before = sandbox.ok(&["verify"]);
+    let workspace = workspace_of(&sandbox);
+    let journal = fs::read_to_string(workspace.join("journal")).unwrap();
+    let kept: Vec<&str> = journal.lines().take(2).collect();
+    fs::write(workspace.join("journal"), format!("{}\n", kept.join("\n"))).unwrap();
+
+    let after = sandbox.ok(&["verify"]);
+    assert!(after.starts_with("journal  2 records") && after.contains("layers   1 of 1 whole") && after.ends_with("Everything is as the journal recorded it.\n"), "{after}");
+    let seal = |said: &str| said.lines().nth(1).unwrap().to_string();
+    assert_ne!(seal(&before), seal(&after), "the hash of the last record is what a cut changes");
+    assert_eq!(sandbox.step_ok("ls"), "one.txt\n");
+}
+
 #[test]
 fn the_jail_shows_a_private_home_and_no_network() {
     let sandbox = Sandbox::new("jail");

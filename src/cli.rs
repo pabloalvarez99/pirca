@@ -12,7 +12,7 @@ use crate::ops::admit::{Limits, Wait};
 use crate::ops::diff::{Counts, Paint, Span};
 use crate::ops::race::{Lane, Progress, RaceLines, RaceReport, RaceRequest, Ran, Verdict};
 use crate::ops::step::Io;
-use crate::ops::{self, commit, diff, nav, race, step};
+use crate::ops::{self, commit, diff, nav, race, step, verify};
 use crate::policy;
 use crate::show;
 use crate::store::journal::{exit_to_json, LayerRef, Program};
@@ -151,6 +151,7 @@ const VERBS: &[Verb] = &[
     Verb { name: "heads", synopsis: "", about: "List the heads and what runs on them", flags: &[], takes_command: false, call: heads },
     Verb { name: "drop", synopsis: "NAME", about: "Remove a head", flags: &[], takes_command: false, call: drop_head },
     Verb { name: "policy", synopsis: "", about: "Show what commands in this workspace can see and reach", flags: &[], takes_command: false, call: show_policy },
+    Verb { name: "verify", synopsis: "", about: "Read every layer again and compare it with what the journal recorded", flags: &["--head"], takes_command: false, call: check },
     Verb { name: "discard", synopsis: "", about: "End the workspace and drop every change", flags: &[], takes_command: false, call: discard },
     Verb { name: "ls", synopsis: "", about: "List every open workspace", flags: &[], takes_command: false, call: list },
 ];
@@ -942,6 +943,38 @@ fn show_policy(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let names: Vec<&str> = tree.opened.env.iter().map(|(name, _)| name.as_str()).collect();
     say!(out, "environment  {}", names.join(" "));
     Ok(0)
+}
+
+fn check(invocation: &Invocation, out: &mut String) -> Result<i32> {
+    let workspace = invocation.workspace()?;
+    let (tree, report) = verify::verify(&workspace)?;
+    let head = invocation.head();
+    let at = tree.head(head)?;
+    say!(out, "journal  {}, each holding the hash of the one before", show::count(report.records as u64, "record", "records"));
+    say!(out, "         the last one hashes to {}", report.seal);
+    for (name, checked, damaged) in [("layers ", report.layers, &report.damaged_layers), ("outputs", report.outputs, &report.damaged_outputs)] {
+        let steps: std::collections::BTreeSet<usize> = damaged.iter().map(|damage| damage.step).collect();
+        say!(out, "{name}  {} of {checked} whole", checked - steps.len());
+        for damage in damaged {
+            say!(out, "         step {}: {}", damage.step, damage.what);
+            for path in &damage.paths {
+                say!(out, "           {path}");
+            }
+        }
+    }
+    if report.is_whole() {
+        say!(out, "Everything is as the journal recorded it.");
+        return Ok(0);
+    }
+    match report.first_damaged_behind(&tree, at) {
+        Some(damaged) => {
+            let whole = tree.nodes[damaged].parent.unwrap_or(0);
+            say!(out, "Step {whole} is the last one behind {head} with every layer whole. `pirca goto {whole}` continues from there.");
+        }
+        None if report.damaged_layers.is_empty() => say!(out, "Every layer is whole, so the files of every step are as they were. Only what some steps printed is lost."),
+        None => say!(out, "Every layer behind {head} is whole. The damage is in steps that {head} does not stand on."),
+    }
+    Ok(1)
 }
 
 fn discard(invocation: &Invocation, out: &mut String) -> Result<i32> {

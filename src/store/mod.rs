@@ -161,8 +161,13 @@ impl Workspace {
 
     /// Reads and validates the journal.
     pub fn load(&self) -> Result<Tree> {
+        Tree::fold(&self.records()?)
+    }
+
+    /// The records of the journal, with their chain of hashes checked.
+    pub fn records(&self) -> Result<Vec<journal::Record>> {
         let mut file = self.journal(false)?;
-        Tree::fold(&journal::read(&mut file)?.records)
+        Ok(journal::read(&mut file)?.records)
     }
 
     /// Reads the journal, lets `decide` choose what to append given the current tree, and
@@ -310,6 +315,13 @@ impl Workspace {
         }
         fs::write(&path, &text).context(|| format!("writing {}", path.display()))?;
         Ok(scanned)
+    }
+
+    /// The manifest kept beside the layers, when it is the one the journal recorded. Unlike
+    /// [`Workspace::manifest`], this never reads the layer itself.
+    pub fn kept_manifest(&self, layer: &LayerRef) -> Option<Manifest> {
+        let text = fs::read_to_string(self.manifest_path(&layer.id)).ok()?;
+        (Digest::of(text.as_bytes()) == layer.digest).then(|| Manifest::decode(&text).ok())?
     }
 
     /// Ends the workspace on disk: the journal is kept under `closed`, everything else goes.
