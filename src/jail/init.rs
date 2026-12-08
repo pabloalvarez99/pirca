@@ -349,20 +349,21 @@ impl Assembly {
                 let to = self.jail.make_dir(checked(target)?).stage("mountpoint", || shown(target))?;
                 mount_new("tmpfs", nosuid_nodev, Some(&format!("mode={mode:o},size={size_mb}m")), &to).stage("tmpfs", || shown(target))
             }
-            Mount::Overlay { target, base, lower_dir, lower_names, scratch } => {
+            Mount::Overlay { target, base, lower_dir, lower_names, squash, scratch } => {
                 // The kernel parses the overlay's options as text, where `,` and `:` separate
                 // items, and the whole string is limited to one page. So every piece is first
                 // bound to a short private path made of safe characters, and the layers are
                 // named relative to the directory that holds them.
                 let parts = Path::new(PARTS).join(index.to_string());
-                for (name, source) in [("base", base), ("layers", lower_dir), ("rw", scratch), ("merged", scratch)] {
+                let merged = parts.join("merged");
+                fs::create_dir_all(&merged).stage("overlay", || shown(&merged))?;
+                let pieces = [("base", Some(base)), ("layers", Some(lower_dir)), ("squash", squash.as_ref()), ("rw", Some(scratch))];
+                for (name, source) in pieces.into_iter().filter_map(|(name, source)| Some((name, source?))) {
                     let part = parts.join(name);
                     fs::create_dir_all(&part).stage("overlay", || shown(&part))?;
-                    if name != "merged" {
-                        let from = self.host.open(checked(source)?).stage("overlay", || format!("{} does not exist", source.display()))?;
-                        let to = sys::open_location(&part).stage("overlay", || shown(&part))?;
-                        bind(&from, &to, false, 0).stage("overlay", || shown(source))?;
-                    }
+                    let from = self.host.open(checked(source)?).stage("overlay", || format!("{} does not exist", source.display()))?;
+                    let to = sys::open_location(&part).stage("overlay", || shown(&part))?;
+                    bind(&from, &to, false, 0).stage("overlay", || shown(source))?;
                 }
                 if let Some(bad) = lower_names.iter().find(|name| name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
                     return refuse("overlay", format!("layer name {bad:?} is not alphanumeric"));
@@ -370,6 +371,9 @@ impl Assembly {
                 let mut lower = lower_names.join(":");
                 if !lower.is_empty() {
                     lower.push(':');
+                }
+                if squash.is_some() {
+                    lower.push_str(&format!("{}/squash:", parts.display()));
                 }
                 // `volatile` stops the kernel from flushing the whole upper filesystem to disk
                 // every time one of these mounts goes away. What a step wrote is not durable
@@ -379,7 +383,6 @@ impl Assembly {
                     return refuse("overlay", format!("{} layers do not fit in one mount", lower_names.len()));
                 }
                 let to = self.jail.make_dir(checked(target)?).stage("mountpoint", || shown(target))?;
-                let merged = parts.join("merged");
                 std::env::set_current_dir(parts.join("layers")).stage("overlay", || "enter the layers".into())?;
                 let mounted = sys::mount_fs(Some(Path::new("overlay")), &merged, Some("overlay"), nosuid_nodev, Some(&data)).stage("overlay", || shown(target));
                 std::env::set_current_dir("/").stage("overlay", || "chdir".into())?;

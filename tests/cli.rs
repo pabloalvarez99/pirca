@@ -348,7 +348,7 @@ fn verify_reads_every_layer_again_and_names_what_is_not_as_it_was() {
     let damaged = text(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{damaged}");
     assert!(damaged.contains("layers   1 of 3 whole\n"), "{damaged}");
-    assert!(damaged.contains("step 2: layer ") && damaged.contains("           d/two.txt is not what the step wrote\n           d/extra.txt was not there\n"), "{damaged}");
+    assert!(damaged.contains("step 2: layer ") && damaged.contains("           d/extra.txt was not there\n           d/two.txt is not what the step wrote\n"), "{damaged}");
     assert!(damaged.contains("step 3: layer ") && damaged.contains(" is gone\n"), "{damaged}");
     assert!(damaged.contains("outputs  2 of 3 whole\n         step 1: its stdout is gone\n"), "{damaged}");
     assert!(damaged.ends_with("Step 1 is the last one behind main with every layer whole. `pirca goto 1` continues from there.\n"), "{damaged}");
@@ -356,6 +356,57 @@ fn verify_reads_every_layer_again_and_names_what_is_not_as_it_was() {
     // The advice holds: from step 1 on, work goes on.
     sandbox.ok(&["goto", "1"]);
     assert_eq!(sandbox.step_ok("cat one.txt"), "one\n");
+}
+
+/// The limits pirca ships with, on a session that is long enough to pass them: a mount is
+/// given 128 layers, and the state here has more.
+#[test]
+fn a_session_with_more_layers_than_one_mount_takes_goes_on() {
+    let sandbox = Sandbox::new("long");
+    sandbox.write("count.txt", "0\n");
+    let steps = 140;
+    for number in 1..=steps {
+        sandbox.ok(&["exec", "--root", ".", &format!("echo {number} > count.txt; echo {number} > only-{number}.txt; [ {number} -lt 3 ] || rm only-$(({number} - 2)).txt")]);
+    }
+    assert_eq!(sandbox.ok(&["exec", "cat count.txt; ls | wc -l"]), format!("{steps}\n3\n"));
+    let squashes: Vec<_> = fs::read_dir(workspace_of(&sandbox).join("squash")).unwrap().collect();
+    assert_eq!(squashes.len(), 1, "the oldest layers stand as one");
+    let verified = sandbox.ok(&["verify"]);
+    assert!(verified.contains(&format!("layers   {steps} of {steps} whole\n")) && verified.contains("squash   1 of 1 whole\n"), "{verified}");
+
+    // Going back to a state from before the squash, and forward again, are both fine.
+    sandbox.ok(&["goto", "100"]);
+    assert_eq!(sandbox.ok(&["exec", "cat count.txt; ls"]), "100\ncount.txt\nonly-100.txt\nonly-99.txt\n");
+    sandbox.ok(&["goto", &steps.to_string()]);
+    sandbox.ok(&["commit"]);
+    assert_eq!(sandbox.read("count.txt"), format!("{steps}\n"));
+    assert_eq!(sandbox.outside(&sandbox.root, "ls"), format!("count.txt\nonly-{}.txt\nonly-{steps}.txt\n", steps - 1));
+}
+
+/// A squash is what commands run on, so one that does not hold what its layers hold is
+/// worse than a damaged layer: `diff` and `commit` would not show what the commands saw.
+#[test]
+fn verify_finds_a_squash_that_is_not_what_its_layers_hold_and_removes_it() {
+    let mut sandbox = Sandbox::new("squash-damage");
+    sandbox.env.push(("PIRCA_SQUASH", "2:1".to_string()));
+    for number in 1..=4 {
+        sandbox.ok(&["exec", "--root", ".", &format!("echo {number} > file-{number}.txt")]);
+    }
+    let squash = fs::read_dir(workspace_of(&sandbox).join("squash")).unwrap().next().unwrap().unwrap().path();
+    fs::remove_file(squash.join("file-1.txt")).unwrap();
+    fs::write(squash.join("planted.txt"), "not from any step\n").unwrap();
+
+    let output = sandbox.pirca(&["verify"]);
+    let said = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.contains("layers   4 of 4 whole\n") && said.contains("squash   0 of 1 whole\n"), "{said}");
+    assert!(said.contains("It is removed, and the next command that needs it builds it again."), "{said}");
+    assert!(said.contains("           file-1.txt is gone\n           planted.txt was not there\n"), "{said}");
+    assert!(!squash.exists());
+
+    // The layers were whole all along, so the next command sees every file, on a new squash.
+    assert_eq!(sandbox.ok(&["exec", "ls"]), "file-1.txt\nfile-2.txt\nfile-3.txt\nfile-4.txt\n");
+    assert!(sandbox.ok(&["verify"]).contains("squash   1 of 1 whole\n"));
 }
 
 #[test]

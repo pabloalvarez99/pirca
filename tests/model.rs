@@ -32,6 +32,8 @@ struct Limits {
     pipes: bool,
     /// Modes other than 644 and 755, on directories too.
     odd_modes: bool,
+    /// The fewest steps of a session, and how many more it may have.
+    steps: (u64, u64),
 }
 
 fn quoted(path: &str) -> String {
@@ -107,7 +109,7 @@ fn random_session(sandbox: &Sandbox, seed: u64, limits: Limits, listing: &str) -
     }
 
     let mut steps = 0;
-    for _ in 0..2 + random.below(5) {
+    for _ in 0..limits.steps.0 + random.below(limits.steps.1) {
         let script: Vec<String> = (0..1 + random.below(7)).map(|_| operation(&mut random, limits)).collect();
         let output = sandbox.step(&format!("{{ {}\n}} 2>/dev/null; true", script.join("\n")));
         assert!(output.status.success(), "seed {seed}: the step could not run\n{}", text(&output.stderr));
@@ -137,7 +139,7 @@ fn seeds(first: u64) -> std::ops::Range<u64> {
 
 #[test]
 fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
-    let limits = Limits { binary: true, pipes: true, odd_modes: true };
+    let limits = Limits { binary: true, pipes: true, odd_modes: true, steps: (2, 5) };
     for seed in seeds(0) {
         let sandbox = Sandbox::new("model");
         let in_jail = random_session(&sandbox, seed, limits, LISTING);
@@ -155,13 +157,46 @@ fn a_commit_leaves_the_real_directory_as_the_jail_showed_it() {
     }
 }
 
+/// A state with many layers is mounted with the oldest of them combined into one, a squash.
+/// These sessions are longer, and `PIRCA_SQUASH` makes a state need a squash after one layer
+/// or a few, so squashes are built, used with layers on top, and replaced all the time. The
+/// kernel then says what the squash shows, and the same state mounted layer by layer says
+/// what it should.
+#[test]
+fn a_squash_shows_what_the_layers_it_stands_for_show() {
+    let limits = Limits { binary: true, pipes: true, odd_modes: true, steps: (5, 8) };
+    let mut squashed = 0;
+    for seed in seeds(200) {
+        let mut sandbox = Sandbox::new("squash");
+        let setting = ["1", "2:1", "3", "3:2"][seed as usize % 4];
+        sandbox.env.push(("PIRCA_SQUASH", setting.to_string()));
+        let on_a_squash = random_session(&sandbox, seed, limits, LISTING);
+
+        sandbox.ok(&["fork", "plain"]);
+        let layer_by_layer = sandbox.command(&["run", "--head", "plain", "--", "sh", "-c", LISTING]).env_remove("PIRCA_SQUASH").output().unwrap();
+        assert_eq!(on_a_squash, text(&layer_by_layer.stdout), "seed {seed}, PIRCA_SQUASH={setting}: the squash does not show what its layers show\n{}", sandbox.ok(&["log"]));
+
+        // pirca's own check of a squash: every path in it is what the manifests say.
+        let verified = sandbox.pirca(&["verify"]);
+        assert!(verified.status.success(), "seed {seed}, PIRCA_SQUASH={setting}:\n{}", text(&verified.stdout));
+        squashed += usize::from(text(&verified.stdout).contains("\nsquash "));
+
+        sandbox.ok(&["drop", "plain"]);
+        sandbox.ok(&["commit"]);
+        assert_eq!(on_a_squash, sandbox.outside(&sandbox.root, LISTING), "seed {seed}, PIRCA_SQUASH={setting}: the commit wrote something other than what the jail showed");
+    }
+    // A session can end on a state with few layers. Most do not.
+    let sessions = seeds(200).count();
+    assert!(sessions < 8 || squashed * 2 > sessions, "only {squashed} of {sessions} sessions ended on a squash, so this test checks little");
+}
+
 #[test]
 fn the_patch_applied_by_git_gives_what_the_jail_showed() {
     if std::process::Command::new("git").arg("--version").output().is_err() {
         eprintln!("skipped: git is not installed");
         return;
     }
-    let limits = Limits { binary: false, pipes: false, odd_modes: false };
+    let limits = Limits { binary: false, pipes: false, odd_modes: false, steps: (2, 5) };
     for seed in seeds(100) {
         let sandbox = Sandbox::new("patch");
         let in_jail = random_session(&sandbox, seed, limits, PATCH_LISTING);

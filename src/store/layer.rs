@@ -94,7 +94,14 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Whether an extended attribute is one that a command can have set on a file of its own:
+/// one of the user's, and not the kernel's bookkeeping for a mount.
+pub fn is_users_own(name: &str) -> bool {
+    (name.starts_with("user.") && !name.starts_with(OVERLAY_PREFIX)) || name.starts_with("system.posix_acl_")
+}
+
 /// Marks `path` in a layer as deleted.
+#[cfg(test)]
 pub fn write_whiteout(path: &Path) -> io::Result<()> {
     sys::make_whiteout(path)
 }
@@ -151,6 +158,18 @@ pub struct Item {
 
 /// Every path of a layer. A directory comes before what it contains, and the names inside a
 /// directory are sorted by their bytes, so one layer has exactly one manifest.
+/// How one path of a manifest compares with the same path of another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Difference {
+    /// The other manifest does not have the path.
+    Missing,
+    /// Only the other manifest has it.
+    Added,
+    /// Both have it, as another kind of thing or with other content.
+    Other,
+    Mode { here: u32, there: u32 },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub items: Vec<Item>,
@@ -237,6 +256,26 @@ impl Manifest {
     /// The layer's digest: the hash of its encoded manifest.
     pub fn digest(&self) -> Digest {
         Digest::of(self.encode().as_bytes())
+    }
+
+    /// The paths where `other` is not this manifest, in the order of their names.
+    pub fn differences(&self, other: &Manifest) -> Vec<(PathBuf, Difference)> {
+        fn by_path(manifest: &Manifest) -> std::collections::BTreeMap<&Path, &Item> {
+            manifest.items.iter().map(|item| (item.path.as_path(), item)).collect()
+        }
+        let (mine, theirs) = (by_path(self), by_path(other));
+        let mut found = Vec::new();
+        for (path, item) in &mine {
+            match theirs.get(path) {
+                None => found.push((path.to_path_buf(), Difference::Missing)),
+                Some(their) if their.what != item.what => found.push((path.to_path_buf(), Difference::Other)),
+                Some(their) if their.mode != item.mode => found.push((path.to_path_buf(), Difference::Mode { here: item.mode, there: their.mode })),
+                Some(_) => {}
+            }
+        }
+        found.extend(theirs.keys().filter(|path| !mine.contains_key(*path)).map(|path| (path.to_path_buf(), Difference::Added)));
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
     }
 
     pub fn totals(&self) -> Totals {

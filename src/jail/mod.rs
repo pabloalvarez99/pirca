@@ -44,9 +44,11 @@ pub enum Mount {
     Bind { source: PathBuf, target: PathBuf, writable: bool },
     /// A writable view of `base` whose changes land in `scratch/upper` and never in `base`.
     /// `lower_names` are directories inside `lower_dir`, newest first, each holding what an
-    /// earlier step changed. `scratch` must contain two directories: `upper`, which may hold
-    /// what an earlier mount of the same view wrote, and `work`, which must be empty.
-    Overlay { target: PathBuf, base: PathBuf, lower_dir: PathBuf, lower_names: Vec<String>, scratch: PathBuf },
+    /// earlier step changed. `squash` is a directory that goes under all of them and holds
+    /// what the steps before those changed. `scratch` must contain two directories: `upper`,
+    /// which may hold what an earlier mount of the same view wrote, and `work`, which must be
+    /// empty.
+    Overlay { target: PathBuf, base: PathBuf, lower_dir: PathBuf, lower_names: Vec<String>, squash: Option<PathBuf>, scratch: PathBuf },
     /// An empty in-memory filesystem.
     Tmpfs { target: PathBuf, size_mb: u32, mode: u32 },
     /// An empty directory in the skeleton of the root.

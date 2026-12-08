@@ -12,6 +12,7 @@ use crate::ops::admit::{Limits, Wait};
 use crate::ops::diff::{Counts, Paint, Span};
 use crate::ops::race::{Lane, Progress, RaceLines, RaceReport, RaceRequest, Ran, Verdict};
 use crate::ops::step::Io;
+use crate::ops::replay::{self, ReplayRequest};
 use crate::ops::{self, commit, diff, nav, race, step, verify};
 use crate::policy;
 use crate::show;
@@ -61,7 +62,7 @@ pub struct Within<'a> {
 
 /// Verbs that are not called from within the shell or by the MCP server. Both run a command
 /// in their own way, and neither starts a second one of itself.
-const NOT_WITHIN: &[&str] = &["run", "exec", "race", "shell", "mcp"];
+const NOT_WITHIN: &[&str] = &["run", "exec", "race", "replay", "shell", "mcp"];
 
 struct Flag {
     name: &'static str,
@@ -151,6 +152,14 @@ const VERBS: &[Verb] = &[
     Verb { name: "heads", synopsis: "", about: "List the heads and what runs on them", flags: &[], takes_command: false, call: heads },
     Verb { name: "drop", synopsis: "NAME", about: "Remove a head", flags: &[], takes_command: false, call: drop_head },
     Verb { name: "policy", synopsis: "", about: "Show what commands in this workspace can see and reach", flags: &[], takes_command: false, call: show_policy },
+    Verb {
+        name: "replay",
+        synopsis: "[STEP...]",
+        about: "Run steps again on the states they ran on, and say which change the same files",
+        flags: &["--head", "--timeout"],
+        takes_command: false,
+        call: run_again,
+    },
     Verb { name: "verify", synopsis: "", about: "Read every layer again and compare it with what the journal recorded", flags: &["--head"], takes_command: false, call: check },
     Verb { name: "discard", synopsis: "", about: "End the workspace and drop every change", flags: &[], takes_command: false, call: discard },
     Verb { name: "ls", synopsis: "", about: "List every open workspace", flags: &[], takes_command: false, call: list },
@@ -945,6 +954,51 @@ fn show_policy(invocation: &Invocation, out: &mut String) -> Result<i32> {
     Ok(0)
 }
 
+fn run_again(invocation: &Invocation, _: &mut String) -> Result<i32> {
+    let workspace = invocation.workspace()?;
+    let steps = invocation.plain.iter().map(|text| text.parse().map_err(|_| Error::new(Kind::Usage, format!("{text}: not a step number")))).collect::<Result<Vec<usize>>>()?;
+    let request = ReplayRequest { head: invocation.head().to_string(), steps, timeout: invocation.timeout()? };
+    // A replay takes as long as the steps took, so each line is printed when its step ends.
+    let mut first = true;
+    let report = replay::replay(&workspace, &request, &mut |replayed, recorded| {
+        if std::mem::take(&mut first) {
+            println!("  step  again       time  command");
+        }
+        let (word, time) = match &replayed.verdict {
+            replay::Verdict::Same => ("same", show::duration(replayed.wall_ms)),
+            replay::Verdict::Differs { .. } => ("differs", show::duration(replayed.wall_ms)),
+            replay::Verdict::Skipped(_) => ("skipped", String::new()),
+        };
+        println!("  {:>4}  {word:<7}  {time:>7}  {}", replayed.step, show::clip(&recorded.program.display(), 60));
+        match &replayed.verdict {
+            replay::Verdict::Same => {}
+            replay::Verdict::Differs { exit, paths } => {
+                if let Some(exit) = exit {
+                    println!("          this time it {}, and the first time it {}", show::exit(*exit), show::exit(recorded.exit));
+                }
+                for path in paths {
+                    println!("          {path}");
+                }
+            }
+            replay::Verdict::Skipped(why) => println!("          {why}"),
+        }
+    })?;
+    let count = |wanted: fn(&replay::Verdict) -> bool| report.steps.iter().filter(|replayed| wanted(&replayed.verdict)).count() as u64;
+    let (same, differ, skipped) = (count(|verdict| *verdict == replay::Verdict::Same), count(|verdict| matches!(verdict, replay::Verdict::Differs { .. })), count(|verdict| matches!(verdict, replay::Verdict::Skipped(_))));
+    let mut summary = format!("{} run again: {same} came out the same, {differ} did not.", show::count(same + differ, "step", "steps"));
+    if skipped > 0 {
+        summary.push_str(&format!(" {} not run again.", show::count(skipped, "step was", "steps were")));
+    }
+    println!("{summary} Nothing was recorded.");
+    Ok(match report.stopped {
+        Some(signal) => {
+            eprintln!("pirca: the replay was stopped by signal {signal}");
+            128 + signal
+        }
+        None => i32::from(differ > 0),
+    })
+}
+
 fn check(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let workspace = invocation.workspace()?;
     let (tree, report) = verify::verify(&workspace)?;
@@ -952,7 +1006,11 @@ fn check(invocation: &Invocation, out: &mut String) -> Result<i32> {
     let at = tree.head(head)?;
     say!(out, "journal  {}, each holding the hash of the one before", show::count(report.records as u64, "record", "records"));
     say!(out, "         the last one hashes to {}", report.seal);
-    for (name, checked, damaged) in [("layers ", report.layers, &report.damaged_layers), ("outputs", report.outputs, &report.damaged_outputs)] {
+    for (name, checked, damaged) in [("layers ", report.layers, &report.damaged_layers), ("outputs", report.outputs, &report.damaged_outputs), ("squash ", report.squashes, &report.damaged_squashes)] {
+        // Most workspaces never have enough layers to need a squash.
+        if name == "squash " && checked == 0 {
+            continue;
+        }
         let steps: std::collections::BTreeSet<usize> = damaged.iter().map(|damage| damage.step).collect();
         say!(out, "{name}  {} of {checked} whole", checked - steps.len());
         for damage in damaged {
@@ -971,7 +1029,7 @@ fn check(invocation: &Invocation, out: &mut String) -> Result<i32> {
             let whole = tree.nodes[damaged].parent.unwrap_or(0);
             say!(out, "Step {whole} is the last one behind {head} with every layer whole. `pirca goto {whole}` continues from there.");
         }
-        None if report.damaged_layers.is_empty() => say!(out, "Every layer is whole, so the files of every step are as they were. Only what some steps printed is lost."),
+        None if report.damaged_layers.is_empty() => say!(out, "Every layer is whole, so the files of every step are as they were."),
         None => say!(out, "Every layer behind {head} is whole. The damage is in steps that {head} does not stand on."),
     }
     Ok(1)

@@ -8,6 +8,7 @@ pub mod commit;
 pub mod diff;
 pub mod nav;
 pub mod race;
+pub mod replay;
 pub mod step;
 pub mod verify;
 
@@ -56,11 +57,11 @@ pub fn find_or_open(store: &Store, dir: &Path, root: Option<&Path>, request: &po
         Some(root) => root.canonicalize().context(|| format!("resolving {}", root.display()))?,
         None => dir.clone(),
     };
-    if let Some(workspace) = store.find(&start)? {
+    if let Some((workspace, tree)) = store.find_loaded(&start)? {
         if root.is_some() && workspace.root != start {
             return Err(Error::new(Kind::Refused, format!("a workspace is already open on {}, and workspaces cannot be nested. Commit or discard it first.", workspace.root.display())));
         }
-        let opened = workspace.load()?.opened;
+        let opened = tree.opened;
         if !policy::covers(&opened.policy, &opened.env, &workspace.root, request)? {
             return Err(Error::new(
                 Kind::Refused,

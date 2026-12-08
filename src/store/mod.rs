@@ -5,6 +5,8 @@
 //!     journal                  the only source of truth, see `journal`
 //!     layers/<id>/             sealed layers, never modified
 //!     manifests/<id>           what each layer holds, with a hash per file, see `layer`
+//!     squash/<state>/          every layer of a state as one, built when a state has too
+//!                              many layers for one mount, see `squash`
 //!     heads/<name>/root/       where the next step on that head writes: `upper` and `work`
 //!     heads/<name>/tool-<i>/   the same pair for each toolchain directory, kept between steps
 //!     heads/<name>/tmp/        the /tmp that commands on that head see
@@ -19,6 +21,7 @@
 
 pub mod journal;
 pub mod layer;
+pub mod squash;
 pub mod tree;
 pub mod view;
 
@@ -75,6 +78,12 @@ impl Store {
 
     /// The open workspace whose root is `dir` or the nearest directory above it.
     pub fn find(&self, dir: &Path) -> Result<Option<Workspace>> {
+        Ok(self.find_loaded(dir)?.map(|(workspace, _)| workspace))
+    }
+
+    /// The same, with the journal as it was read to find the workspace. Reading a journal
+    /// costs time in proportion to its length, so a caller that needs it takes it from here.
+    pub fn find_loaded(&self, dir: &Path) -> Result<Option<(Workspace, Tree)>> {
         for root in dir.ancestors() {
             let candidate = Workspace { dir: self.workspace_dir(root), root: root.to_path_buf(), closed: self.dir.join("closed") };
             if !candidate.dir.join("journal").exists() {
@@ -85,7 +94,7 @@ impl Store {
                 continue;
             }
             match tree.status {
-                tree::Status::Open | tree::Status::Committing(_) => return Ok(Some(candidate)),
+                tree::Status::Open | tree::Status::Committing(_) => return Ok(Some((candidate, tree))),
                 // The process that ended this workspace died before it could tidy up.
                 tree::Status::Committed | tree::Status::Discarded => candidate.archive()?,
             }
@@ -177,15 +186,20 @@ impl Workspace {
     /// will be appended to.
     pub fn transact<T>(&self, decide: impl FnOnce(&Tree) -> Result<(Vec<Event>, T)>) -> Result<(Tree, T)> {
         let mut file = self.journal(true)?;
-        let mut contents = journal::read(&mut file)?;
-        let tree = Tree::fold(&contents.records)?;
+        let contents = journal::read(&mut file)?;
+        let mut tree = Tree::fold(&contents.records)?;
         let (events, value) = decide(&tree)?;
         if events.is_empty() {
             return Ok((tree, value));
         }
-        let appended = journal::append(&mut file, &contents, now_ms(), &events)?;
-        contents.records.extend(appended);
-        Ok((Tree::fold(&contents.records)?, value))
+        // The tree takes the new records in before they are written, so a record that does
+        // not follow from the ones before it is an error here and never a line of the journal.
+        let records = journal::follow(&contents, now_ms(), &events);
+        for record in &records {
+            tree.apply(record)?;
+        }
+        journal::append(&mut file, &contents, &records)?;
+        Ok((tree, value))
     }
 
     pub fn layers_dir(&self) -> PathBuf {
@@ -194,6 +208,10 @@ impl Workspace {
 
     pub fn layer_dir(&self, id: &str) -> PathBuf {
         self.dir.join("layers").join(id)
+    }
+
+    pub fn squash_dir(&self) -> PathBuf {
+        self.dir.join("squash")
     }
 
     pub fn home_dir(&self) -> PathBuf {

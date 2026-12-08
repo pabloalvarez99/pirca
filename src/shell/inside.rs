@@ -90,7 +90,7 @@ impl Inside {
     pub fn at(workspace: &Workspace, tree: &Tree, head: &str, state: usize) -> Result<Inside> {
         let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(head)?);
         // Only the table is wanted, so nothing is created for the views that would be written to.
-        let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, home: &home, tmp: &tmp }, &[], &mut |_| Ok(PathBuf::new()))?;
+        let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, squash: None, home: &home, tmp: &tmp }, &[], &mut |_| Ok(PathBuf::new()))?;
         Ok(Inside { root: workspace.root.clone(), view: View::at(workspace, tree, state)?, mounts: spec.mounts })
     }
 
@@ -226,7 +226,7 @@ pub(crate) mod tests {
             Mount::Dev { shm_mb: 1 },
             Mount::Tmpfs { target: "/run".into(), size_mb: 1, mode: 0o755 },
             Mount::Bind { source: outside.join("home"), target: "/home/me".into(), writable: true },
-            Mount::Overlay { target: "/home/me/project".into(), base: root.clone(), lower_dir: PathBuf::new(), lower_names: Vec::new(), scratch: PathBuf::new() },
+            Mount::Overlay { target: "/home/me/project".into(), base: root.clone(), lower_dir: PathBuf::new(), lower_names: Vec::new(), squash: None, scratch: PathBuf::new() },
             Mount::Mask { target: "/home/me/project/secrets".into() },
         ];
         // The jail shows the root at another path than the host has it, to tell the two apart.

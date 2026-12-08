@@ -63,12 +63,46 @@ pub struct Opened {
     pub version: String,
 }
 
+/// What becomes of the files a command changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// They are the step's layer, however the command ended.
+    Always,
+    /// They are the step's layer only if the command exits with status 0.
+    IfSucceeded,
+    /// They are dropped unread. The command is there to look, as the judge of a race is.
+    Never,
+}
+
+impl Keep {
+    /// What `--atomic` asks for, or its absence.
+    pub fn atomic(atomic: bool) -> Keep {
+        if atomic {
+            Keep::IfSucceeded
+        } else {
+            Keep::Always
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Keep::Always => "always",
+            Keep::IfSucceeded => "if_succeeded",
+            Keep::Never => "never",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub head: String,
     pub parent: StateId,
     pub program: Program,
     pub cwd: String,
+    /// Variables that were given to this command alone, on top of the ones its shell had.
+    pub env: Vec<(String, String)>,
+    /// Whether the layer below is all the command changed, or what was let through.
+    pub keep: Keep,
     /// When the command started, in microseconds since the epoch, on the clock the kernel
     /// stamps files with. A real file stamped at or after this moment may have changed without
     /// the command seeing it, and `commit` will not write over it.
@@ -191,6 +225,8 @@ fn event_to_json(event: &Event) -> Json {
                 Program::Argv(argv) => Json::object([("argv", strings_to_json(argv))]),
             }),
             ("cwd", step.cwd.as_str().into()),
+            ("env", pairs_to_json(&step.env)),
+            ("keep", step.keep.name().into()),
             ("started_us", step.started_us.into()),
             ("exit", exit_to_json(step.exit)),
             (
@@ -341,6 +377,13 @@ fn event_from_json(value: &Json) -> Decoded<Event> {
                 parent: digest(value, "parent")?,
                 program,
                 cwd: text(value, "cwd")?,
+                env: pairs(field(value, "env")?)?,
+                keep: match text(value, "keep")?.as_str() {
+                    "always" => Keep::Always,
+                    "if_succeeded" => Keep::IfSucceeded,
+                    "never" => Keep::Never,
+                    other => return Err(format!("unknown keep {other:?}")),
+                },
                 started_us: number(value, "started_us")?,
                 exit: exit_from_json(field(value, "exit")?)?,
                 usage: Usage { wall_ms: number(usage, "wall_ms")?, user_ms: number(usage, "user_ms")?, system_ms: number(usage, "system_ms")?, max_rss_kb: number(usage, "max_rss_kb")? },
@@ -413,28 +456,31 @@ pub fn read(file: &mut File) -> Result<Contents> {
     parse(&text)
 }
 
-/// Appends events after `contents`, which must have just been read from `file` under the
-/// journal lock. Returns the new records.
-pub fn append(file: &mut File, contents: &Contents, at_ms: u64, events: &[Event]) -> Result<Vec<Record>> {
+/// The records that `events` become after `contents`, not written yet.
+pub fn follow(contents: &Contents, at_ms: u64, events: &[Event]) -> Vec<Record> {
     let mut prev = contents.records.last().map_or(NO_PREVIOUS, |record| record.hash);
-    let mut text = String::new();
     let mut records = Vec::new();
     for (seq, event) in (contents.records.len() as u64..).zip(events) {
-        let (line, hash) = encode(seq, at_ms, prev, event);
-        text.push_str(&line);
-        text.push('\n');
+        let (_, hash) = encode(seq, at_ms, prev, event);
         records.push(Record { seq, at_ms, prev, event: event.clone(), hash });
         prev = hash;
     }
+    records
+}
+
+/// Appends the records that [`follow`] made after `contents`, which must have just been
+/// read from `file` under the journal lock.
+pub fn append(file: &mut File, contents: &Contents, records: &[Record]) -> Result<()> {
+    let text: String = records.iter().map(|record| format!("{}\n", encode(record.seq, record.at_ms, record.prev, &record.event).0)).collect();
     if file.metadata()?.len() != contents.valid_bytes {
         file.set_len(contents.valid_bytes)?;
     }
     file.seek(SeekFrom::Start(contents.valid_bytes))?;
     file.write_all(text.as_bytes())?;
-    if events.iter().any(Event::must_survive_a_crash) {
+    if records.iter().any(|record| record.event.must_survive_a_crash()) {
         file.sync_data()?;
     }
-    Ok(records)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,6 +501,8 @@ mod tests {
             parent,
             program: Program::Shell("echo \"hi\"\n\tthere, ¿qué tal?".into()),
             cwd: "/home/u/app".into(),
+            env: vec![("PIRCA_LANE".into(), "2".into())],
+            keep: Keep::IfSucceeded,
             started_us: 1_700_000_000_000_000,
             exit: Exit::Code(3),
             usage: Usage { wall_ms: 1200, user_ms: 30, system_ms: 12, max_rss_kb: 4096 },
@@ -481,7 +529,7 @@ mod tests {
         vec![
             opened(),
             step(state),
-            Event::Stepped(Step { program: Program::Argv(vec!["make".into(), "test".into()]), exit: Exit::Signal(9), layer: None, shell: None, output: None, ..match step(state) {
+            Event::Stepped(Step { program: Program::Argv(vec!["make".into(), "test".into()]), env: vec![], keep: Keep::Never, exit: Exit::Signal(9), layer: None, shell: None, output: None, ..match step(state) {
                 Event::Stepped(step) => step,
                 _ => unreachable!(),
             } }),

@@ -19,6 +19,8 @@ pub struct Sandbox {
     pub store: PathBuf,
     /// What pirca is told the home directory is. It holds one file, `secret.txt`.
     pub home: PathBuf,
+    /// Variables that every `pirca` of this sandbox runs with.
+    pub env: Vec<(&'static str, String)>,
 }
 
 impl Sandbox {
@@ -31,7 +33,7 @@ impl Sandbox {
         }
         let dir = dir.canonicalize().unwrap();
         fs::write(dir.join("home/secret.txt"), "a secret of the host\n").unwrap();
-        Sandbox { root: dir.join("root"), store: dir.join("store"), home: dir.join("home"), dir }
+        Sandbox { root: dir.join("root"), store: dir.join("store"), home: dir.join("home"), dir, env: Vec::new() }
     }
 
     /// A path next to the root, for copies and patches.
@@ -52,7 +54,11 @@ impl Sandbox {
     /// `pirca` with these arguments, set to run in the root with this sandbox's store and home.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pirca"));
-        command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home).env_remove("PIRCA_CRASH_AT").env_remove("PIRCA_TERM_AT");
+        command.args(args).current_dir(&self.root).env("PIRCA_STORE", &self.store).env("HOME", &self.home);
+        for unset in ["PIRCA_CRASH_AT", "PIRCA_TERM_AT", "PIRCA_SQUASH"] {
+            command.env_remove(unset);
+        }
+        command.envs(self.env.iter().map(|(name, value)| (name, value)));
         command
     }
 

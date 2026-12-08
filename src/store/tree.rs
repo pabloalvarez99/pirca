@@ -72,7 +72,8 @@ impl Tree {
         Ok(tree)
     }
 
-    fn apply(&mut self, record: &Record) -> Result<()> {
+    /// Takes in the record that follows the ones the tree was folded from.
+    pub(super) fn apply(&mut self, record: &Record) -> Result<()> {
         let seq = record.seq;
         if matches!(self.status, Status::Committed | Status::Discarded) {
             return Err(corrupt(seq, "a record follows the end of the workspace"));
@@ -192,7 +193,7 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::super::journal::{encode, Program, NO_PREVIOUS};
+    use super::super::journal::{encode, Keep, Program, NO_PREVIOUS};
     use super::*;
     use crate::jail::{Exit, Network, Usage};
     use crate::policy::Policy;
@@ -222,6 +223,8 @@ mod tests {
                 parent,
                 program: Program::Shell("x".into()),
                 cwd: "/r".into(),
+                env: vec![],
+                keep: Keep::Always,
                 started_us: self.0.len() as u64,
                 exit: Exit::Code(0),
                 usage: Usage::default(),

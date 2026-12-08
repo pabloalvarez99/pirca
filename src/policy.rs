@@ -154,6 +154,9 @@ pub fn covers(policy: &Policy, env: &[(String, String)], root: &Path, request: &
 pub struct Dirs<'a> {
     pub root: &'a Path,
     pub layers: &'a Path,
+    /// What stands for the layers that are older than the ones a step's chain names, when
+    /// the state has more layers than one mount is given.
+    pub squash: Option<&'a Path>,
     pub home: &'a Path,
     pub tmp: &'a Path,
 }
@@ -226,7 +229,7 @@ pub fn spec(policy: &Policy, dirs: &Dirs, chain: &[String], scratch: &mut dyn Fn
         if !real.is_dir() || real.starts_with(dirs.root) || dirs.root.starts_with(&real) {
             continue;
         }
-        placed.push(Mount::Overlay { target: real.clone(), base: real, lower_dir: dirs.layers.to_path_buf(), lower_names: Vec::new(), scratch: scratch(Scratch::Toolchain(index))? });
+        placed.push(Mount::Overlay { target: real.clone(), base: real, lower_dir: dirs.layers.to_path_buf(), lower_names: Vec::new(), squash: None, scratch: scratch(Scratch::Toolchain(index))? });
     }
     for path in &policy.read_only {
         placed.push(Mount::Bind { source: path.into(), target: path.into(), writable: false });
@@ -239,6 +242,7 @@ pub fn spec(policy: &Policy, dirs: &Dirs, chain: &[String], scratch: &mut dyn Fn
         base: dirs.root.to_path_buf(),
         lower_dir: dirs.layers.to_path_buf(),
         lower_names: chain.to_vec(),
+        squash: dirs.squash.map(Path::to_path_buf),
         scratch: scratch(Scratch::Root)?,
     });
     placed.sort_by_key(|mount| mount.target().map_or(0, |target| target.components().count()));

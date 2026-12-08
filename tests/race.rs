@@ -319,3 +319,36 @@ fn a_race_that_cannot_start_says_why_and_leaves_no_workspace() {
     sandbox.ok(&["exec", "--root", ".", "true"]);
     assert!(sandbox.fails(&["fork", "main.1"], 2).contains("is not a valid head name"));
 }
+
+/// A state with many layers is mounted on a squash, one directory that stands for the
+/// oldest of them. The lanes of a race all start from one state, so they all need the same
+/// squash, at the same moment, and none of them may wait for another to end.
+#[test]
+fn the_lanes_of_a_race_run_together_on_one_squash() {
+    let mut sandbox = Sandbox::new("race-squash");
+    sandbox.env.push(("PIRCA_SQUASH", "2:1".to_string()));
+    let shared = Shared::of(&sandbox);
+    let mut opening = vec!["exec".to_string(), "--root".into(), ".".into()];
+    opening.extend(shared.options());
+    opening.push("echo 1 > one.txt".into());
+    sandbox.ok(&opening.iter().map(String::as_str).collect::<Vec<_>>());
+    for number in 2..=5 {
+        sandbox.ok(&["exec", &format!("echo {number} > file-{number}.txt; echo {number} >> one.txt")]);
+    }
+    let squashes = || fs::read_dir(workspace_of(&sandbox).join("squash")).map(|entries| entries.count()).unwrap_or(0);
+    assert_eq!(squashes(), 1, "five layers behind the head, and a mount is given two");
+
+    // Each lane says it is there and passes once all four are. Lanes that ran one after
+    // another would never see each other.
+    let line = "cat one.txt > seen.txt; touch $S/here-$PIRCA_LANE; until [ $(ls $S | wc -l) = 4 ]; do sleep 0.05; done";
+    let output = race(&sandbox, &[], &["-n", "4", line]);
+    assert_eq!(output.status.code(), Some(0), "{}{}", text(&output.stdout), text(&output.stderr));
+    assert_eq!(sandbox.step_ok("cat seen.txt"), "1\n2\n3\n4\n5\n", "every lane saw all five layers");
+    assert!(squashes() <= 2, "the lanes shared a squash instead of building one each");
+    assert!(sandbox.ok(&["verify"]).contains("Everything is as the journal recorded it."));
+}
+
+/// The directory of the only workspace in the sandbox's store.
+fn workspace_of(sandbox: &Sandbox) -> PathBuf {
+    fs::read_dir(sandbox.store.join("ws")).unwrap().next().unwrap().unwrap().path()
+}

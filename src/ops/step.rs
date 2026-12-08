@@ -7,9 +7,10 @@ use crate::error::{Context, Error, Kind, Result};
 use crate::jail::{self, Exec, Exit, NoSink, Sink, Stdio, Usage};
 use crate::json::Json;
 use crate::policy::{self, Dirs, Scratch};
+pub use crate::store::journal::Keep;
 use crate::store::journal::{exit_to_json, Event, LayerRef, Output, Program, ShellState, Step};
 use crate::store::tree::Tree;
-use crate::store::{layer, random_name, Workspace};
+use crate::store::{layer, random_name, squash, Workspace};
 use crate::sys;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ pub enum Io {
     /// The command reads nothing, and its output is stored with the step. With `echo`, the
     /// output is also copied to pirca's own as it arrives.
     Recorded { echo: bool },
+    /// The command reads nothing, and what it prints is dropped.
+    Dropped,
 }
 
 /// Whoever asked for a recorded command, when they can call it off while it runs.
@@ -35,28 +38,6 @@ pub trait Caller {
     fn hear(&mut self);
     /// Whether the caller has called the command off, and the signal that says why.
     fn called_off(&self) -> Option<i32>;
-}
-
-/// What becomes of the files a command changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keep {
-    /// They are the step's layer, however the command ended.
-    Always,
-    /// They are the step's layer only if the command exits with status 0.
-    IfSucceeded,
-    /// They are dropped unread. The command is there to look, as the judge of a race is.
-    Never,
-}
-
-impl Keep {
-    /// What `--atomic` asks for, or its absence.
-    pub fn atomic(atomic: bool) -> Keep {
-        if atomic {
-            Keep::IfSucceeded
-        } else {
-            Keep::Always
-        }
-    }
 }
 
 pub struct StepRequest<'a> {
@@ -238,10 +219,6 @@ pub(crate) fn tick_after(entered: u64) -> u64 {
     }
 }
 
-/// Runs the request's command in the jail, on top of the state its head points at, and records
-/// the result as a new state.
-///
-/// If the jail cannot be built the command never runs and nothing is recorded.
 /// Holds back the signals that ask pirca to stop, until this is dropped.
 ///
 /// While a command runs, the jail reads those signals and stops the command. Between the
@@ -262,42 +239,72 @@ impl Drop for UntilRecorded {
     }
 }
 
-pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
-    let StepRequest { head, program, cwd: start_dir, caller_dir, io, caller, timeout, keep, env: passing } = request;
-    let words = match &program {
+/// A command to run on top of a state, apart from what becomes of what it changes.
+pub(super) struct Run<'a, 'c> {
+    pub program: &'a Program,
+    /// Where the command starts. `None` means where the shell of the state is.
+    pub cwd: Option<PathBuf>,
+    pub caller_dir: Option<PathBuf>,
+    pub io: Io,
+    pub caller: Option<&'c mut dyn Caller>,
+    pub timeout: Option<Duration>,
+    pub env: &'a [(String, String)],
+}
+
+/// A command that has run and is not recorded.
+pub(super) struct Ran {
+    pub outcome: jail::Outcome,
+    /// The directory that holds what the command changed.
+    pub upper: PathBuf,
+    pub output: Option<Captured>,
+    pub started_us: u64,
+    /// The directory the command started in.
+    pub started_in: String,
+    /// The directory and variables of the shell before the command, and after it when the
+    /// command was a shell line that changed them.
+    pub shell: ShellState,
+    pub new_shell: Option<ShellState>,
+    /// What the command ran on stays in place until this is dropped.
+    _below: squash::Below,
+    _signals: UntilRecorded,
+}
+
+/// Runs a command in the jail on top of state `at`, with the scratch space of `head`, whose
+/// lock the caller holds. `entered` is a reading of the precise clock from before that lock
+/// was taken.
+///
+/// If the jail cannot be built the command never runs, and the error says so.
+pub(super) fn run_on(workspace: &Workspace, tree: &Tree, at: usize, head: &str, entered: u64, run: Run) -> Result<Ran> {
+    let Run { program, cwd: start_dir, caller_dir, io, caller, timeout, env: passing } = run;
+    let words = match program {
         Program::Shell(line) => std::slice::from_ref(line),
         Program::Argv(argv) => argv.as_slice(),
     };
     if words.iter().any(|word| word.contains('\0')) {
         return Err(Error::new(Kind::Usage, "the command holds a NUL character, and no program can be given one in its arguments"));
     }
-    let entered = precise_clock_us();
-    let display = program.display();
-    let _lock = workspace.lock_head(&head, &display)?;
-    let tree = workspace.load()?;
-    require_open(&tree)?;
-    let at = tree.head(&head)?;
-    let parent = tree.nodes[at].id;
-    super::require_layers(workspace, &tree, at)?;
-    let chain: Vec<String> = tree.chain(at).iter().map(|layer| layer.id.clone()).collect();
+    super::require_layers(workspace, tree, at)?;
+    let below = squash::below(workspace, tree, at)?;
     let shell = tree.shell(at);
-    let cwd = start_dir.unwrap_or_else(|| shell_dir(&tree, at, &workspace.root, caller_dir.as_deref()));
+    let cwd = start_dir.unwrap_or_else(|| shell_dir(tree, at, &workspace.root, caller_dir.as_deref()));
     let cwd_text = cwd.to_str().ok_or_else(|| Error::new(Kind::Refused, "the working directory is not valid UTF-8"))?.to_string();
 
-    let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(&head)?);
+    let (layers, home, tmp) = (workspace.layers_dir(), workspace.home_dir(), workspace.tmp_dir(head)?);
     let mut upper = PathBuf::new();
-    let spec = policy::spec(&tree.opened.policy, &Dirs { root: &workspace.root, layers: &layers, home: &home, tmp: &tmp }, &chain, &mut |scratch| match scratch {
+    let dirs = Dirs { root: &workspace.root, layers: &layers, squash: below.squash.as_ref().map(|held| held.dir.as_path()), home: &home, tmp: &tmp };
+    let spec = policy::spec(&tree.opened.policy, &dirs, &below.layers, &mut |scratch| match scratch {
         Scratch::Root => {
-            let dir = workspace.scratch(&head, "root", false)?;
+            let dir = workspace.scratch(head, "root", false)?;
             upper = dir.join("upper");
             Ok(dir)
         }
-        Scratch::Toolchain(index) => workspace.scratch(&head, &format!("tool-{index}"), true),
+        Scratch::Toolchain(index) => workspace.scratch(head, &format!("tool-{index}"), true),
     })?;
 
     let (stdio, mut recorder) = match io {
         Io::Terminal => (Stdio::Inherit, None),
         Io::Recorded { echo } => (Stdio::Capture, Some(Recorder::create(&workspace.out_dir(), &random_name(8)?, echo)?)),
+        Io::Dropped => (Stdio::Capture, None),
     };
     let mut env = shell.env.clone();
     env.retain(|(name, _)| !passing.iter().any(|(given, _)| given == name));
@@ -309,20 +316,20 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
     env.push(("TERM".into(), term));
     // A shell line starts in the root and changes directory itself, so that a directory that
     // no longer exists is something the shell reports and not a jail that cannot be built.
-    let (argv, start_in, is_shell) = match &program {
+    let (argv, start_in, is_shell) = match program {
         Program::Shell(line) => (vec![shell_program().to_string(), "-c".into(), SHELL_WRAPPER.into(), "pirca".into(), line.clone(), cwd_text.clone()], workspace.root.clone(), true),
         Program::Argv(argv) => (argv.clone(), cwd.clone(), false),
     };
     let exec = Exec { argv, env, cwd: start_in, stdio, side_channel: is_shell, timeout };
     let started_us = tick_after(entered);
-    let _signals = UntilRecorded::hold()?;
+    let signals = UntilRecorded::hold()?;
     let outcome = match (&mut recorder, caller) {
         (Some(recorder), Some(caller)) => jail::run(&spec, &exec, &mut Attended { recorder, caller }),
         (Some(recorder), None) => jail::run(&spec, &exec, recorder),
         (None, _) => jail::run(&spec, &exec, &mut NoSink),
     };
     crash::point("step-ran", 1);
-    workspace.tidy(&head);
+    workspace.tidy(head);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -334,23 +341,40 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
         }
     };
     let output = recorder.map(Recorder::finish);
+    let new_shell = if is_shell { parse_shell_state(&outcome.side_channel, passing).filter(|state| *state != shell) } else { None };
+    Ok(Ran { outcome, upper, output, started_us, started_in: cwd_text, shell, new_shell, _below: below, _signals: signals })
+}
+
+/// Runs the request's command in the jail, on top of the state its head points at, and records
+/// the result as a new state.
+///
+/// If the jail cannot be built the command never runs and nothing is recorded.
+pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
+    let StepRequest { head, program, cwd, caller_dir, io, caller, timeout, keep, env } = request;
+    let entered = precise_clock_us();
+    let _lock = workspace.lock_head(&head, &program.display())?;
+    let tree = workspace.load()?;
+    require_open(&tree)?;
+    let at = tree.head(&head)?;
+    let parent = tree.nodes[at].id;
+    let ran = run_on(workspace, &tree, at, &head, entered, Run { program: &program, cwd, caller_dir, io, caller, timeout, env: &env })?;
 
     // What will not be kept in any case is not read. Sealing hashes every file.
     let sealed = match keep {
         Keep::Never => None,
-        Keep::Always | Keep::IfSucceeded => layer::seal(&upper)?,
+        Keep::Always | Keep::IfSucceeded => layer::seal(&ran.upper)?,
     };
-    let kept = keep == Keep::Always || outcome.exit.succeeded();
+    let exit = ran.outcome.exit;
+    let kept = keep == Keep::Always || exit.succeeded();
     let layer = match &sealed {
-        Some(manifest) if kept => Some(workspace.adopt_layer(&upper, manifest)?),
+        Some(manifest) if kept => Some(workspace.adopt_layer(&ran.upper, manifest)?),
         _ => None,
     };
     let rolled_back = sealed.is_some() && !kept;
 
-    let new_shell = if is_shell { parse_shell_state(&outcome.side_channel, &passing).filter(|state| *state != shell) } else { None };
-    let ends_in = new_shell.as_ref().map_or(shell.cwd.clone(), |state| state.cwd.clone());
-    let recorded = output.as_ref().map(|captured| Output { id: captured.id.clone(), stdout_bytes: captured.stdout.total, stderr_bytes: captured.stderr.total });
-    let step = Step { head: head.clone(), parent, program, cwd: cwd_text.clone(), started_us, exit: outcome.exit, usage: outcome.usage, layer: layer.clone(), shell: new_shell, output: recorded };
+    let ends_in = ran.new_shell.as_ref().map_or(ran.shell.cwd.clone(), |state| state.cwd.clone());
+    let recorded = ran.output.as_ref().map(|captured| Output { id: captured.id.clone(), stdout_bytes: captured.stdout.total, stderr_bytes: captured.stderr.total });
+    let step = Step { head: head.clone(), parent, program, cwd: ran.started_in.clone(), env, keep, started_us: ran.started_us, exit, usage: ran.outcome.usage, layer: layer.clone(), shell: ran.new_shell.clone(), output: recorded };
     let (tree, ()) = workspace.transact(|tree| {
         // The head lock is held, so nothing else can have moved this head. Checking costs
         // nothing and turns a broken assumption into an error instead of a wrong journal.
@@ -360,7 +384,7 @@ pub fn step(workspace: &Workspace, request: StepRequest) -> Result<StepReport> {
         Ok((vec![Event::Stepped(step)], ()))
     })?;
     let number = tree.head(&head)?;
-    Ok(StepReport { number, exit: outcome.exit, usage: outcome.usage, layer, rolled_back, output, started_in: cwd_text, cwd: ends_in })
+    Ok(StepReport { number, exit, usage: ran.outcome.usage, layer, rolled_back, output: ran.output.clone(), started_in: ran.started_in.clone(), cwd: ends_in })
 }
 
 #[cfg(test)]

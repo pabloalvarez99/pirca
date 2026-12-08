@@ -8,11 +8,9 @@ use super::capture::{self, Channel};
 use crate::error::Result;
 use crate::hash::Digest;
 use crate::store::journal::LayerRef;
-use crate::store::layer::{self, Item, Manifest};
+use crate::store::layer::{self, Difference, Manifest};
 use crate::store::tree::Tree;
-use crate::store::Workspace;
-use std::collections::BTreeMap;
-use std::path::Path;
+use crate::store::{squash, Workspace};
 
 /// The most paths that are named for one damaged layer.
 const PATHS_SHOWN: usize = 5;
@@ -38,11 +36,15 @@ pub struct Report {
     pub outputs: usize,
     pub damaged_layers: Vec<Damage>,
     pub damaged_outputs: Vec<Damage>,
+    /// How many squashes are on disk. A squash stands for the layers of a state as one
+    /// layer, and commands run on it. It is a cache, so one that is damaged is removed.
+    pub squashes: usize,
+    pub damaged_squashes: Vec<Damage>,
 }
 
 impl Report {
     pub fn is_whole(&self) -> bool {
-        self.damaged_layers.is_empty() && self.damaged_outputs.is_empty()
+        self.damaged_layers.is_empty() && self.damaged_outputs.is_empty() && self.damaged_squashes.is_empty()
     }
 
     /// The oldest step behind `state`, or `state` itself, whose layer is damaged.
@@ -56,7 +58,7 @@ pub fn verify(workspace: &Workspace) -> Result<(Tree, Report)> {
     let records = workspace.records()?;
     let tree = Tree::fold(&records)?;
     let seal = records.last().map(|record| record.hash).unwrap_or(crate::store::journal::NO_PREVIOUS);
-    let mut report = Report { records: records.len(), seal, layers: 0, outputs: 0, damaged_layers: Vec::new(), damaged_outputs: Vec::new() };
+    let mut report = Report { records: records.len(), seal, layers: 0, outputs: 0, damaged_layers: Vec::new(), damaged_outputs: Vec::new(), squashes: 0, damaged_squashes: Vec::new() };
     for (number, node) in tree.nodes.iter().enumerate() {
         let Some(step) = &node.step else { continue };
         if let Some(recorded) = &step.layer {
@@ -74,6 +76,13 @@ pub fn verify(workspace: &Workspace) -> Result<(Tree, Report)> {
                 report.damaged_outputs.push(Damage { step: number, what, paths: Vec::new() });
             }
         }
+    }
+    for checked in squash::check(workspace, &tree)? {
+        report.squashes += 1;
+        let Some((expected, found)) = checked.differs else { continue };
+        let then = if checked.removed { "It is removed, and the next command that needs it builds it again" } else { "A command is running on it, so it stays" };
+        let what = format!("what stands for the layers up to here does not hold what they hold. {then}. The steps that ran on it saw the paths below as they should not be");
+        report.damaged_squashes.push(Damage { step: checked.step, what, paths: differences(&expected, &found) });
     }
     Ok((tree, report))
 }
@@ -98,40 +107,32 @@ fn layer_damage(workspace: &Workspace, step: usize, recorded: &LayerRef) -> Opti
 
 /// The paths where a layer on disk is not the layer its manifest describes, a few of them.
 fn differences(recorded: &Manifest, found: &Manifest) -> Vec<String> {
-    fn by_path(manifest: &Manifest) -> BTreeMap<&Path, &Item> {
-        manifest.items.iter().map(|item| (item.path.as_path(), item)).collect()
-    }
-    let (recorded, found) = (by_path(recorded), by_path(found));
-    let mut said = Vec::new();
-    let mut more = 0;
-    let mut say = |text: String| {
-        if said.len() < PATHS_SHOWN {
-            said.push(text);
-        } else {
-            more += 1;
+    a_few(recorded.differences(found).into_iter().map(|(path, difference)| {
+        let path = path.display();
+        match difference {
+            Difference::Missing => format!("{path} is gone"),
+            Difference::Added => format!("{path} was not there"),
+            Difference::Other => format!("{path} is not what the step wrote"),
+            Difference::Mode { here, there } => format!("{path} has mode {there:o}, and the step left {here:o}"),
         }
-    };
-    for (path, was) in &recorded {
-        match found.get(path) {
-            None => say(format!("{} is gone", path.display())),
-            Some(is) if is.what != was.what => say(format!("{} is not what the step wrote", path.display())),
-            Some(is) if is.mode != was.mode => say(format!("{} has mode {:o}, and the step left {:o}", path.display(), is.mode, was.mode)),
-            Some(_) => {}
-        }
+    }))
+}
+
+/// The first few of these lines, and one that says how many more there are.
+pub(super) fn a_few(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines: Vec<String> = lines.collect();
+    if lines.len() > PATHS_SHOWN {
+        let more = lines.len() - PATHS_SHOWN;
+        lines.truncate(PATHS_SHOWN);
+        lines.push(format!("and {more} more"));
     }
-    for path in found.keys().filter(|path| !recorded.contains_key(*path)) {
-        say(format!("{} was not there", path.display()));
-    }
-    if more > 0 {
-        said.push(format!("and {more} more"));
-    }
-    said
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::layer::What;
+    use crate::store::layer::{Item, What};
 
     fn file(path: &str, mode: u32, content: &[u8]) -> Item {
         Item { path: path.into(), mode, what: What::File { size: content.len() as u64, content: Digest::of(content) } }
@@ -141,7 +142,7 @@ mod tests {
     fn the_paths_that_differ_are_named_with_what_happened_to_them() {
         let recorded = Manifest { items: vec![file("changed", 0o644, b"a"), file("gone", 0o644, b"b"), file("mode", 0o644, b"c"), file("same", 0o644, b"d")] };
         let found = Manifest { items: vec![file("added", 0o644, b"x"), file("changed", 0o644, b"other"), file("mode", 0o600, b"c"), file("same", 0o644, b"d")] };
-        assert_eq!(differences(&recorded, &found), ["changed is not what the step wrote", "gone is gone", "mode has mode 600, and the step left 644", "added was not there"]);
+        assert_eq!(differences(&recorded, &found), ["added was not there", "changed is not what the step wrote", "gone is gone", "mode has mode 600, and the step left 644"]);
         assert!(differences(&recorded, &recorded).is_empty());
     }
 

@@ -174,6 +174,20 @@ fn combine(older: Option<Decided>, what: &What, mode: u32, layer: usize, started
     }
 }
 
+/// One path of [`View::merged`].
+#[derive(Clone, Debug)]
+pub struct Merged<'a> {
+    /// Relative to the root.
+    pub path: PathBuf,
+    /// A directory is opaque here when nothing older may show through it, whether a layer
+    /// marked it so or a layer under it had something else at the path.
+    pub what: &'a What,
+    pub mode: u32,
+    /// The directory of the layer that holds the path. For a directory that several layers
+    /// have, it is the newest of them, the one whose mode and times a mount shows.
+    pub layer: &'a Path,
+}
+
 /// A state of a directory: the real directory and the layers on top of it.
 pub struct View {
     root: PathBuf,
@@ -223,6 +237,24 @@ impl View {
             }
         }
         Some(())
+    }
+
+    /// The layers of the view as one layer: for every path that any of them mentions, what
+    /// the newest of those says, and the layer that holds it. Over any real directory, that
+    /// one layer shows what all of them show together.
+    ///
+    /// The paths come in the order a manifest has, a directory before what it contains.
+    pub fn merged(&self) -> Vec<Merged<'_>> {
+        fn walk<'a>(view: &'a View, decided: &'a BTreeMap<OsString, Decided>, under: &Path, into: &mut Vec<Merged<'a>>) {
+            for (name, decided) in decided {
+                let path = under.join(name);
+                into.push(Merged { path: path.clone(), what: &decided.what, mode: decided.mode, layer: &view.layers[decided.layer] });
+                walk(view, &decided.children, &path, into);
+            }
+        }
+        let mut merged = Vec::new();
+        walk(self, &self.top, Path::new(""), &mut merged);
+        merged
     }
 
     /// The top directory of the view.
