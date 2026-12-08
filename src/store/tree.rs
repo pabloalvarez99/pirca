@@ -10,6 +10,7 @@ use super::journal::{Event, LayerRef, Opened, Program, Record, ShellState, State
 use crate::error::{Error, Kind, Result};
 use crate::hash::Digest;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// The head every workspace starts with.
 pub const MAIN: &str = "main";
@@ -37,8 +38,9 @@ pub struct Node {
 pub struct Tree {
     pub opened: Opened,
     pub status: Status,
-    /// States in the order they were created. A state's index is its step number.
-    pub nodes: Vec<Node>,
+    /// States in the order they were created. A state's index is its step number. A state
+    /// never changes, so the copies of a tree share them.
+    pub nodes: Vec<Rc<Node>>,
     index: HashMap<StateId, usize>,
     /// Head name to the step number it points at.
     pub heads: BTreeMap<String, usize>,
@@ -61,7 +63,7 @@ impl Tree {
         let mut tree = Tree {
             opened: opened.clone(),
             status: Status::Open,
-            nodes: vec![Node { id: first.hash, parent: None, step: None, at_ms: first.at_ms }],
+            nodes: vec![Rc::new(Node { id: first.hash, parent: None, step: None, at_ms: first.at_ms })],
             index: HashMap::from([(first.hash, 0)]),
             heads: BTreeMap::from([(MAIN.to_string(), 0)]),
             trail: HashMap::new(),
@@ -88,7 +90,7 @@ impl Tree {
                 }
                 *head = self.nodes.len();
                 self.index.insert(record.hash, self.nodes.len());
-                self.nodes.push(Node { id: record.hash, parent: Some(parent), step: Some(step.clone()), at_ms: record.at_ms });
+                self.nodes.push(Rc::new(Node { id: record.hash, parent: Some(parent), step: Some(step.clone()), at_ms: record.at_ms }));
             }
             Event::Moved { head, to } => {
                 let to = self.find(to).ok_or_else(|| corrupt(seq, "the target state does not exist"))?;

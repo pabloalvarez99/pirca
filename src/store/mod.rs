@@ -31,12 +31,20 @@ use crate::json::Json;
 use crate::sys;
 use journal::{Event, LayerRef, Opened};
 use layer::Manifest;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tree::Tree;
+
+thread_local! {
+    /// What this process last read of each journal, by workspace directory. pirca has one
+    /// thread, so this is one table. See [`Workspace::load`].
+    static READ: RefCell<HashMap<PathBuf, (Tree, journal::End)>> = RefCell::new(HashMap::new());
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
@@ -169,11 +177,44 @@ impl Workspace {
     }
 
     /// Reads and validates the journal.
+    ///
+    /// One command reads it several times: to find the workspace, again once it holds the
+    /// head, and again to append. Reading a journal takes time in proportion to its length,
+    /// and a journal only grows. So a process keeps what it read, and the next time it reads
+    /// what was appended since. `records` reads all of it again.
     pub fn load(&self) -> Result<Tree> {
-        Tree::fold(&self.records()?)
+        let mut file = self.journal(false)?;
+        Ok(self.read(&mut file)?.0)
     }
 
-    /// The records of the journal, with their chain of hashes checked.
+    /// The tree of the journal behind `file`, which is locked, and where that journal ends.
+    fn read(&self, file: &mut File) -> Result<(Tree, journal::End)> {
+        let known = READ.with(|read| read.borrow().get(&self.dir).cloned());
+        let appended = match known {
+            Some((mut tree, end)) => match journal::read_after(file, &end)? {
+                Some(more) => {
+                    for record in &more.records {
+                        tree.apply(record)?;
+                    }
+                    Some((tree, more.end))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let read = match appended {
+            Some(read) => read,
+            None => {
+                let contents = journal::read(file)?;
+                (Tree::fold(&contents.records)?, contents.end)
+            }
+        };
+        READ.with(|known| known.borrow_mut().insert(self.dir.clone(), read.clone()));
+        Ok(read)
+    }
+
+    /// Every record of the journal, read again from the file, with the chain of hashes
+    /// checked from the first one.
     pub fn records(&self) -> Result<Vec<journal::Record>> {
         let mut file = self.journal(false)?;
         Ok(journal::read(&mut file)?.records)
@@ -186,19 +227,19 @@ impl Workspace {
     /// will be appended to.
     pub fn transact<T>(&self, decide: impl FnOnce(&Tree) -> Result<(Vec<Event>, T)>) -> Result<(Tree, T)> {
         let mut file = self.journal(true)?;
-        let contents = journal::read(&mut file)?;
-        let mut tree = Tree::fold(&contents.records)?;
+        let (mut tree, end) = self.read(&mut file)?;
         let (events, value) = decide(&tree)?;
         if events.is_empty() {
             return Ok((tree, value));
         }
         // The tree takes the new records in before they are written, so a record that does
         // not follow from the ones before it is an error here and never a line of the journal.
-        let records = journal::follow(&contents, now_ms(), &events);
+        let records = journal::follow(&end, now_ms(), &events);
         for record in &records {
             tree.apply(record)?;
         }
-        journal::append(&mut file, &contents, &records)?;
+        let end = journal::append(&mut file, &end, &records)?;
+        READ.with(|known| known.borrow_mut().insert(self.dir.clone(), (tree.clone(), end)));
         Ok((tree, value))
     }
 

@@ -404,49 +404,76 @@ fn event_from_json(value: &Json) -> Decoded<Event> {
     })
 }
 
-/// Reads one line and checks that its hash matches its bytes.
-pub fn decode(line: &str) -> Decoded<Record> {
+/// Splits a line into the text its hash covers and the hash, having checked that they agree.
+fn checked(line: &str) -> Decoded<(String, Digest)> {
     let cut = line.rfind(HASH_FIELD).ok_or("no hash field")?;
     let claimed = line[cut + HASH_FIELD.len()..].strip_suffix("\"}").and_then(Digest::from_hex).ok_or("malformed hash field")?;
     let body = format!("{}}}", &line[..cut]);
     if Digest::of(body.as_bytes()) != claimed {
         return Err("the line does not match its hash".to_string());
     }
+    Ok((body, claimed))
+}
+
+/// Reads one line and checks that its hash matches its bytes.
+pub fn decode(line: &str) -> Decoded<Record> {
+    let (body, hash) = checked(line)?;
     let value = Json::parse(&body)?;
-    Ok(Record { seq: number(&value, "seq")?, at_ms: number(&value, "at")?, prev: digest(&value, "prev")?, event: event_from_json(field(&value, "event")?)?, hash: claimed })
+    Ok(Record { seq: number(&value, "seq")?, at_ms: number(&value, "at")?, prev: digest(&value, "prev")?, event: event_from_json(field(&value, "event")?)?, hash })
 }
 
 // ───────────────────────────── the file ─────────────────────────────
 
-/// The records of a journal, plus how many bytes of the file they cover. A crash can leave a
-/// partial last line. It is not counted, and the next append overwrites it.
-pub struct Contents {
-    pub records: Vec<Record>,
-    pub valid_bytes: u64,
+/// Where a journal ends, which is all that the next record has to follow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct End {
+    /// How many bytes of the file the records cover. A crash can leave a partial last line.
+    /// It is not counted, and the next append overwrites it.
+    pub bytes: u64,
+    /// How many records there are.
+    pub records: u64,
+    /// The hash of the last record. Every record holds the hash of the one before it, so
+    /// this one value stands for all of them.
+    pub last: Digest,
+    /// How many of `bytes` are the last record's line.
+    last_line: u64,
 }
 
-/// Parses a journal and checks the chain.
+impl End {
+    const OF_NOTHING: End = End { bytes: 0, records: 0, last: NO_PREVIOUS, last_line: 0 };
+}
+
+/// Records read from a journal, and where they end.
+pub struct Contents {
+    pub records: Vec<Record>,
+    pub end: End,
+}
+
+/// Parses the lines that follow `end` and checks the chain.
 ///
 /// Only a last line with no line ending is forgiven. That is what an append cut short by a
 /// crash leaves, on the file systems pirca has been tried on. A complete line that does not
 /// match its hash, wherever it is, means the journal is not what pirca wrote.
-pub fn parse(text: &str) -> Result<Contents> {
+fn parse_after(text: &str, mut end: End) -> Result<Contents> {
     let mut records: Vec<Record> = Vec::new();
-    let mut valid_bytes = 0u64;
     let mut rest = text;
-    while let Some(end) = rest.find('\n') {
-        let line = &rest[..end];
-        let number = records.len() + 1;
-        let record = decode(line).map_err(|why| Error::new(Kind::Corrupt, format!("journal line {number}: {why}")))?;
-        let expected_prev = records.last().map_or(NO_PREVIOUS, |previous| previous.hash);
-        if record.seq != records.len() as u64 || record.prev != expected_prev {
+    while let Some(line_end) = rest.find('\n') {
+        let number = end.records + 1;
+        let record = decode(&rest[..line_end]).map_err(|why| Error::new(Kind::Corrupt, format!("journal line {number}: {why}")))?;
+        if record.seq != end.records || record.prev != end.last {
             return Err(Error::new(Kind::Corrupt, format!("journal line {number} does not follow the line before it")));
         }
+        let line_bytes = line_end as u64 + 1;
+        end = End { bytes: end.bytes + line_bytes, records: end.records + 1, last: record.hash, last_line: line_bytes };
         records.push(record);
-        valid_bytes += end as u64 + 1;
-        rest = &rest[end + 1..];
+        rest = &rest[line_end + 1..];
     }
-    Ok(Contents { records, valid_bytes })
+    Ok(Contents { records, end })
+}
+
+/// Parses a whole journal and checks the chain.
+pub fn parse(text: &str) -> Result<Contents> {
+    parse_after(text, End::OF_NOTHING)
 }
 
 pub fn read(file: &mut File) -> Result<Contents> {
@@ -456,11 +483,39 @@ pub fn read(file: &mut File) -> Result<Contents> {
     parse(&text)
 }
 
-/// The records that `events` become after `contents`, not written yet.
-pub fn follow(contents: &Contents, at_ms: u64, events: &[Event]) -> Vec<Record> {
-    let mut prev = contents.records.last().map_or(NO_PREVIOUS, |record| record.hash);
+/// Reads what was appended to a journal after `end`, which is where an earlier read of it
+/// by this process ended.
+///
+/// A journal only grows, so what is before `end` is what was read then. This is checked on
+/// the last record of that read. Its hash covers the hash of the record before it, and so
+/// on back to the first, so finding it where it was is finding the journal that was read.
+/// `None` means it is not there: the file is another journal, or one that was damaged since,
+/// and reading it whole says which.
+///
+/// A record before the last one that changes while this process runs is not seen here.
+/// The process goes on with the journal it validated, and the next whole read refuses the
+/// file. Every new process starts with a whole read, and so does `verify`.
+pub fn read_after(file: &mut File, end: &End) -> Result<Option<Contents>> {
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(end.bytes - end.last_line))?;
+    if file.read_to_string(&mut text).is_err() {
+        return Ok(None);
+    }
+    let last_line = end.last_line as usize;
+    let is_in_place = text.len() >= last_line
+        && text.is_char_boundary(last_line)
+        && text[..last_line].strip_suffix('\n').is_some_and(|line| !line.contains('\n') && matches!(checked(line), Ok((_, hash)) if hash == end.last));
+    if !is_in_place {
+        return Ok(None);
+    }
+    parse_after(&text[last_line..], *end).map(Some)
+}
+
+/// The records that `events` become after `end`, not written yet.
+pub fn follow(end: &End, at_ms: u64, events: &[Event]) -> Vec<Record> {
+    let mut prev = end.last;
     let mut records = Vec::new();
-    for (seq, event) in (contents.records.len() as u64..).zip(events) {
+    for (seq, event) in (end.records..).zip(events) {
         let (_, hash) = encode(seq, at_ms, prev, event);
         records.push(Record { seq, at_ms, prev, event: event.clone(), hash });
         prev = hash;
@@ -468,19 +523,27 @@ pub fn follow(contents: &Contents, at_ms: u64, events: &[Event]) -> Vec<Record> 
     records
 }
 
-/// Appends the records that [`follow`] made after `contents`, which must have just been
-/// read from `file` under the journal lock.
-pub fn append(file: &mut File, contents: &Contents, records: &[Record]) -> Result<()> {
-    let text: String = records.iter().map(|record| format!("{}\n", encode(record.seq, record.at_ms, record.prev, &record.event).0)).collect();
-    if file.metadata()?.len() != contents.valid_bytes {
-        file.set_len(contents.valid_bytes)?;
+/// Appends the records that [`follow`] made after `end`, which must have just been read
+/// from `file` under the journal lock. Returns where the journal ends now.
+pub fn append(file: &mut File, end: &End, records: &[Record]) -> Result<End> {
+    let mut text = String::new();
+    let mut after = *end;
+    for record in records {
+        let (line, _) = encode(record.seq, record.at_ms, record.prev, &record.event);
+        let line_bytes = line.len() as u64 + 1;
+        after = End { bytes: after.bytes + line_bytes, records: after.records + 1, last: record.hash, last_line: line_bytes };
+        text.push_str(&line);
+        text.push('\n');
     }
-    file.seek(SeekFrom::Start(contents.valid_bytes))?;
+    if file.metadata()?.len() != end.bytes {
+        file.set_len(end.bytes)?;
+    }
+    file.seek(SeekFrom::Start(end.bytes))?;
     file.write_all(text.as_bytes())?;
     if records.iter().any(|record| record.event.must_survive_a_crash()) {
         file.sync_data()?;
     }
-    Ok(())
+    Ok(after)
 }
 
 #[cfg(test)]
@@ -585,8 +648,58 @@ mod tests {
         let torn = &text[..text.len() - 20];
         let contents = parse(torn).unwrap();
         assert_eq!(contents.records.len(), 1);
-        assert_eq!(contents.valid_bytes as usize, first_line_len);
+        assert_eq!(contents.end.bytes as usize, first_line_len);
         assert_eq!(whole.records.len(), 2);
+    }
+
+    #[test]
+    fn a_second_read_takes_only_what_was_appended_and_ends_where_a_whole_read_ends() {
+        let dir = crate::testing::TempDir::new("journal");
+        let path = dir.path().join("journal");
+        let events = all_events();
+        let lines: Vec<String> = journal(&events).lines().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, lines[..3].concat()).unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let first = read(&mut file).unwrap();
+        assert_eq!(first.records.len(), 3);
+
+        // Nothing was appended.
+        let nothing = read_after(&mut file, &first.end).unwrap().unwrap();
+        assert!(nothing.records.is_empty());
+        assert_eq!(nothing.end, first.end);
+
+        // Two whole lines and the start of a third were appended.
+        std::fs::write(&path, format!("{}{}", lines[..5].concat(), &lines[5][..30])).unwrap();
+        let more = read_after(&mut file, &first.end).unwrap().unwrap();
+        assert_eq!(more.records.iter().map(|record| record.event.clone()).collect::<Vec<_>>(), events[3..5]);
+        assert_eq!(more.end, read(&mut file).unwrap().end);
+
+        // What `append` says the end is, is where a read finds it. The partial line goes.
+        let appended = append(&mut file, &more.end, &follow(&more.end, 9, &events[5..6])).unwrap();
+        let whole = read(&mut file).unwrap();
+        assert_eq!(whole.records.len(), 6);
+        assert_eq!(appended, whole.end);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), whole.end.bytes);
+    }
+
+    #[test]
+    fn a_second_read_of_a_journal_that_is_not_the_one_read_before_starts_over() {
+        let dir = crate::testing::TempDir::new("journal");
+        let path = dir.path().join("journal");
+        let text = journal(&all_events());
+        std::fs::write(&path, &text).unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let end = read(&mut file).unwrap().end;
+
+        // The last record with another hash, a journal that is shorter, and one whose last
+        // line moved because a byte was added before it.
+        let flipped = if text.ends_with("0\"}\n") { "1\"}\n" } else { "0\"}\n" };
+        let other_hash = format!("{}{flipped}", &text[..text.len() - 4]);
+        let other = journal(&[opened(), step(Digest::of(b"other"))]);
+        for replaced in [other_hash, other, format!(" {text}")] {
+            std::fs::write(&path, &replaced).unwrap();
+            assert!(read_after(&mut file, &end).unwrap().is_none(), "{replaced}");
+        }
     }
 
     #[test]
