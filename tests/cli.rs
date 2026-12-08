@@ -598,3 +598,18 @@ fn diff_shows_one_step_or_everything_and_can_be_narrowed_to_a_path() {
     assert!(sandbox.fails(&["diff", "--step", "9"], 2).contains("there is no step 9"));
     assert!(sandbox.fails(&["diff", "../outside"], 2).contains("is outside the workspace"));
 }
+
+#[test]
+fn a_bit_that_makes_a_program_run_as_its_owner_is_named_before_a_commit() {
+    let sandbox = Sandbox::new("setuid");
+    sandbox.write("tool.sh", "echo hi\n");
+    sandbox.write("old", "x\n");
+    sandbox.step_ok("printf '#!/bin/sh\\n' > new; chmod 4755 new; chmod 2755 old; chmod 755 tool.sh; mkdir shared; chmod 2775 shared");
+    let status = sandbox.ok(&["status"]);
+    for line in ["  A new  10 B  mode 4755 (setuid)", "  M old  2 B  mode 644 -> 2755 (setgid)", "  A shared  directory  mode 2775 (setgid)", "  M tool.sh  8 B  mode 644 -> 755\n"] {
+        assert!(status.contains(line), "{line:?} is missing:\n{status}");
+    }
+    // A commit writes the bits as the jail showed them.
+    sandbox.ok(&["commit"]);
+    assert_eq!(sandbox.outside(&sandbox.root, "stat -c '%a %n' new old shared"), "4755 new\n2755 old\n2775 shared\n");
+}

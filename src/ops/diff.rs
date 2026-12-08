@@ -136,8 +136,17 @@ pub fn summary(changes: &[Change], paint: Paint) -> String {
             (_, Some(Node { kind: NodeKind::Symlink { target }, .. })) => format!("-> {}", target.display()),
             _ => String::new(),
         };
+        // A bit that makes a program run as the file's owner or group is said in words, on a
+        // new file too. Whoever reads this before a commit must not miss it.
+        let special = |mode: u32| match mode & 0o6000 {
+            0 => "",
+            0o4000 => " (setuid)",
+            0o2000 => " (setgid)",
+            _ => " (setuid, setgid)",
+        };
         let mode = match (&change.before, &change.after) {
-            (Some(before), Some(after)) if before.mode != after.mode && change.letter() == 'M' => format!("  mode {:o} -> {:o}", before.mode, after.mode),
+            (Some(before), Some(after)) if before.mode != after.mode && change.letter() == 'M' => format!("  mode {:o} -> {:o}{}", before.mode, after.mode, special(after.mode)),
+            (_, Some(after)) if after.mode & 0o6000 != 0 => format!("  mode {:o}{}", after.mode, special(after.mode)),
             _ => String::new(),
         };
         out.push_str(&format!("{} {}  {}{}\n", paint.letter(change.letter()), quoted("", &change.path), detail, mode));
