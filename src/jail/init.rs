@@ -253,14 +253,16 @@ fn wait_for(command: sys::Pid, signals: &OwnedFd) -> Step<sys::WaitStatus> {
 
 // ───────────────────────────── the root filesystem ─────────────────────────────
 
+/// A directory of the new root that holds what is needed only while the root is assembled:
+/// the host's tree and the mount points below. It is a tmpfs of its own, and it is detached
+/// and removed before the command starts. No path of a spec may lie inside it.
+const WORK: &str = "/.pirca-assembly";
 /// Where the host's tree is visible while the new root is being assembled.
-const OLD: &str = "/oldroot";
-/// Where the new root is assembled.
-const NEW: &str = "/newroot";
+const OLD: &str = "/.pirca-assembly/host";
 /// Where a new filesystem is mounted before it moves to its place in the new root.
-const STAGE: &str = "/stage";
+const STAGE: &str = "/.pirca-assembly/stage";
 /// Private mount points for the pieces of overlays. They never appear inside the jail.
-const PARTS: &str = "/parts";
+const PARTS: &str = "/.pirca-assembly/parts";
 
 /// A directory that paths are resolved inside.
 ///
@@ -358,9 +360,14 @@ fn mount_new(fstype: &str, flags: u64, data: Option<&str>, target: &OwnedFd) -> 
 
 /// Builds the view from `spec` on an empty tmpfs and makes it the root of this mount namespace.
 ///
-/// The sequence is the one bubblewrap uses. Pivot into a scratch tmpfs first, so that the whole
-/// host tree hangs under one directory and nothing in the new root can shadow a source path.
-/// Assemble the new root from it. Then pivot into the new root and detach the host tree.
+/// The tmpfs becomes the root first, with the host's tree hung under one directory of it, so
+/// that nothing in the new root can shadow a source path. The view is assembled around that
+/// directory. Then the directory goes, and the host's tree with it.
+///
+/// `pivot_root` is called once. Inside that call the kernel visits every task of the machine,
+/// to move the ones whose root is the old one. On a machine with 7,600 tasks one call was
+/// measured at 2.7 ms of CPU. The sequence this started as, the one bubblewrap uses, assembles
+/// the root in a directory of a scratch tmpfs and pivots a second time to enter it.
 fn build_root(spec: &Spec) -> Step<()> {
     // Nothing mounted from here on may propagate back to the host's mount namespace.
     sys::mount_fs(
@@ -372,62 +379,57 @@ fn build_root(spec: &Spec) -> Step<()> {
     )
     .stage("root", || "make mounts private".into())?;
 
-    let scratch = ["/tmp", "/var/tmp", "/mnt", "/run", "/usr"]
+    let new_root = ["/tmp", "/var/tmp", "/mnt", "/run", "/usr"]
         .iter()
         .map(Path::new)
         .find(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
         .ok_or(Failure {
             stage: "root",
             errno: 0,
-            detail: "no directory to assemble the root in".into(),
+            detail: "no directory to mount the new root on".into(),
         })?;
-    sys::mount_fs(
-        Some(Path::new("tmpfs")),
-        scratch,
-        Some("tmpfs"),
-        sys::MS_NOSUID | sys::MS_NODEV,
-        Some("mode=0755,size=16m"),
-    )
-    .stage("root", || "scratch tmpfs".into())?;
-    for name in ["newroot", "oldroot", "stage", "parts"] {
-        fs::create_dir(scratch.join(name)).stage("root", || name.into())?;
+    let tmpfs = |at: &Path, options: &str| {
+        sys::mount_fs(
+            Some(Path::new("tmpfs")),
+            at,
+            Some("tmpfs"),
+            sys::MS_NOSUID | sys::MS_NODEV,
+            Some(options),
+        )
+    };
+    // Before the pivot, a place of the new root is named through the directory it is mounted on.
+    let before_pivot = |path: &str| new_root.join(path.trim_start_matches('/'));
+    tmpfs(new_root, "mode=0755,size=16m").stage("root", || "the new root".into())?;
+    fs::create_dir(before_pivot(WORK)).stage("root", || WORK.into())?;
+    tmpfs(&before_pivot(WORK), "mode=0700,size=16m").stage("root", || WORK.into())?;
+    for dir in [OLD, STAGE, PARTS] {
+        fs::create_dir(before_pivot(dir)).stage("root", || dir.into())?;
     }
-    let new_root = scratch.join("newroot");
-    sys::mount_fs(
-        Some(&new_root),
-        &new_root,
-        None,
-        sys::MS_BIND | sys::MS_REC,
-        None,
-    )
-    .stage("root", || "bind the new root".into())?;
-    sys::pivot_root(scratch, &scratch.join("oldroot"))
-        .stage("root", || "pivot into the scratch tmpfs".into())?;
+    sys::pivot_root(new_root, &before_pivot(OLD))
+        .stage("root", || "pivot into the new root".into())?;
     std::env::set_current_dir("/").stage("root", || "chdir".into())?;
 
     {
         let assembly = Assembly {
             host: Scope::at(OLD).stage("root", || OLD.into())?,
-            jail: Scope::at(NEW).stage("root", || NEW.into())?,
+            jail: Scope::at("/").stage("root", || "/".into())?,
             network: spec.network,
         };
         for (index, mount) in spec.mounts.iter().enumerate() {
             assembly.apply(mount, index)?;
         }
-        // The skeleton of the root is not a place to write. Only what was mounted writable is.
-        sys::add_mount_attrs(assembly.jail.0.as_fd(), sys::MOUNT_ATTR_RDONLY, false)
-            .stage("root", || "seal the skeleton".into())?;
         // The descriptors that name the host tree close here, before it is detached.
     }
 
     sys::unmount_detach(Path::new(OLD)).stage("root", || "detach the host tree".into())?;
-    std::env::set_current_dir(NEW).stage("root", || "enter the new root".into())?;
-    // Pivoting a directory onto itself stacks the old root on top of the new one, and detaching
-    // "." then removes it. No directory for the old root has to exist inside the jail.
-    sys::pivot_root(Path::new("."), Path::new("."))
-        .stage("root", || "pivot into the new root".into())?;
-    sys::unmount_detach(Path::new(".")).stage("root", || "detach the scratch tmpfs".into())?;
-    std::env::set_current_dir("/").stage("root", || "chdir".into())?;
+    // What is mounted under the work directory goes with it: the pieces of the overlays, which
+    // the overlays hold on to by themselves.
+    sys::unmount_detach(Path::new(WORK)).stage("root", || "detach the work directory".into())?;
+    fs::remove_dir(WORK).stage("root", || "remove the work directory".into())?;
+    // The skeleton of the root is not a place to write. Only what was mounted writable is.
+    let root = sys::open_location(Path::new("/")).stage("root", || "/".into())?;
+    sys::add_mount_attrs(root.as_fd(), sys::MOUNT_ATTR_RDONLY, false)
+        .stage("root", || "seal the skeleton".into())?;
     Ok(())
 }
 
@@ -438,14 +440,24 @@ fn checked(path: &Path) -> Step<&Path> {
         && path
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-    if normal {
-        Ok(path)
-    } else {
-        refuse(
+    if !normal {
+        return refuse(
             "spec",
             format!("{} is not a normalized absolute path", path.display()),
-        )
+        );
     }
+    // A mount placed there would leave with the work directory, and the view would lack it
+    // without a word.
+    if path.starts_with(WORK) {
+        return refuse(
+            "spec",
+            format!(
+                "{WORK} is where pirca assembles the root, so {} cannot be part of a view",
+                path.display()
+            ),
+        );
+    }
+    Ok(path)
 }
 
 /// The parts of `/proc` that speak for the whole machine and can be written: the kernel's

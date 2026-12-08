@@ -232,6 +232,39 @@ fn the_parts_of_proc_that_speak_for_the_machine_are_covered() {
 }
 
 #[test]
+fn nothing_of_the_assembly_is_left_in_the_root_a_command_gets() {
+    let sandbox = Sandbox::new("assembly");
+    let seen = sandbox.ok(&[
+        "exec",
+        "--root",
+        ".",
+        "ls -A /; echo ---; touch /new 2>&1; echo ---; cat /proc/self/mountinfo",
+    ]);
+    let parts: Vec<&str> = seen.split("---\n").collect();
+    let [names, touched, mounts] = parts.as_slice() else {
+        panic!("{seen}");
+    };
+    // While the root is built, the host's tree hangs in a directory of it. That directory is
+    // gone when the command starts, and the top of the root cannot be written.
+    assert!(!names.contains("pirca"), "{names}");
+    assert!(touched.contains("Read-only file system"), "{touched}");
+    let points: Vec<&str> = mounts
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .collect();
+    assert!(
+        !points.iter().any(|point| point.contains("pirca-assembly")),
+        "{mounts}"
+    );
+    // One mount is the root. Nothing lies under it or over it.
+    assert_eq!(
+        points.iter().filter(|point| **point == "/").count(),
+        1,
+        "{mounts}"
+    );
+}
+
+#[test]
 fn a_command_of_root_has_no_capabilities_either() {
     let sandbox = Sandbox::new("selftest-root");
     // `unshare -r` runs pirca as uid 0 of a user namespace, which is how pirca finds itself
