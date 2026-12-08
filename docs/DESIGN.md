@@ -123,6 +123,11 @@ In place of `./try.sh` an orchestrator puts the command that starts an agent, an
 gets an agent of its own. The lanes that lost stay in the log, and `pirca goto 2` takes
 lane 1's attempt after all.
 
+Three verbs look at the workspace itself and at the machine it runs on. `pirca verify` reads
+every layer again and compares it with the journal. `pirca replay` runs the steps again and
+says which of them change the same files. `pirca selftest` tries, from inside a jail on the
+machine at hand, what a jail is there to refuse.
+
 ## Shape
 
 ### Data
@@ -145,12 +150,16 @@ Workspace = journal + layers + heads, for one root directory.
 Undo, redo, branches and races are the same operation on this structure: a head moves along the
 tree. Nothing is copied and nothing is deleted until the workspace closes.
 
+The record of a step holds what it takes to run the command again: the command, the directory
+it started in, the variables its shell had exported, and the state it ran on.
+
 ### Flow of one step
 
 ```
 take the head lock
-fold the journal                     -> chain of layers from the head's state down to the root
-build the jail from the policy       -> an overlay of that chain with a fresh upper directory
+fold the journal                     -> the layers from the head's state down to the root, the
+                                        oldest of them as one squash when a mount cannot take all
+build the jail from the policy       -> an overlay of those layers with a fresh upper directory
 run the command inside               -> exit status, resource usage, output
 seal the upper directory             -> strip kernel bookkeeping, hash contents, write the manifest
 append `Stepped` to the journal      -> the head now points at the new state
@@ -167,12 +176,19 @@ other module knows where toolchains live or which paths are masked.
 | Mechanism | What it stops |
 | --- | --- |
 | User namespace, one mapped uid | Any path to real root. Setuid binaries gain nothing. |
+| No capabilities, an empty bounding set, `no_new_privs` | Gaining a privilege inside the jail, for a caller who is root too. |
 | Mount namespace built from an empty tmpfs | Reading anything that was not put in the view. The home directory is not in it. |
 | Overlay on the root directory | Writing to the real files. Writes land in the layer. |
 | PID namespace with pirca as init | Seeing or signalling host processes. Leftover processes die with the step. |
 | Network namespace with loopback only | Any connection out, unless the policy shares the host network. |
-| seccomp filter | Nested namespaces, mounts, kernel modules, keyrings, bpf, terminal injection. |
-| Landlock | A second fence on the same paths, in case a mount is wrong. |
+| IPC, UTS and cgroup namespaces | The host's shared memory and message queues, its hostname, its tree of control groups. |
+| Read-only covers in `/proc` | Writing the kernel's settings, which file modes alone keep from a caller who is root. |
+| seccomp filter | Nested namespaces, mounts, kernel modules, keyrings, bpf, the kernel's log, terminal injection. |
+| Landlock, from Linux 5.19 | Creating, changing or removing anything outside the writable paths, when a mount is wrong. From Linux 6.12, connecting to an abstract Unix socket made outside the jail. |
+
+`pirca selftest` tries these rows from inside a jail on the machine at hand, with two
+exceptions. It does not try the IPC, UTS and cgroup namespaces. And where the mounts hold, a
+write never gets as far as Landlock, so a test with a seeded fault tries that fence.
 
 ### Invariants and where they live
 
@@ -185,6 +201,11 @@ other module knows where toolchains live or which paths are masked.
 - The journal is validated when it is read. Code past that boundary trusts the folded tree.
 - The on-disk form of a layer (whiteout devices, the opaque attribute) is known to `store::layer`
   only. `diff` and `commit` use its reader and never touch the kernel's encoding.
+- A squash is a cache. Only a mount reads it, and removing one loses nothing.
+- The system calls a jail refuses are listed once. The filter is assembled from that table, and
+  `selftest` makes every call in it.
+- A commit begins only after the kernel has said that every directory it changes can be
+  written. Nothing reaches the real directory before the journal says that a commit began.
 
 ### What it deliberately does not do
 
@@ -196,12 +217,15 @@ other module knows where toolchains live or which paths are masked.
   underneath the paths it would write.
 - It does not make a commit atomic against a crash. A commit is resumable, and each file changes
   atomically.
+- It does not limit memory or CPU time. A step has a limit on the number of its processes and,
+  when asked, on how long it runs. There are no control groups.
 
 ### Interface depth
 
-The public surface is nineteen verbs. Behind them sit the namespace setup, overlay
-semantics, a BPF assembler, journal recovery, conflict detection and admission control. A caller never orders
-operations: each verb takes its own locks, folds the journal and appends its event.
+The public surface is twenty-two verbs. Behind them sit the namespace setup, overlay
+semantics, a BPF assembler, Landlock rules, journal recovery, conflict detection, the squashing
+of layers and admission control. A caller never orders operations: each verb takes its own
+locks, folds the journal and appends its event.
 
 ## Synthesis decision
 
@@ -256,6 +280,14 @@ public plurality.
   gone to.
 - We accept that the load gate takes every lane for one running process, in exchange for a
   scheduler that needs no daemon and knows nothing about what a lane runs.
+- We accept that a file an earlier step wrote gets a second name and a new change time when a
+  squash is built, in exchange for a squash that copies no data.
+- We accept that a commit writes the modes a step set, setuid bits included, in exchange for a
+  real directory that is exactly what the jail showed. `status` names those bits.
+- We accept one whole read of the journal in every process, about 5 µs a record, in exchange
+  for having no copy of the folded tree on disk to keep true.
+- We accept that `replay` puts back the root directory and nothing else, in exchange for steps
+  that record a hash of their files and not a copy of the machine.
 - We accept that a second Ctrl-C does not cut short the recording of a step, in exchange for
   never losing a command that ran. Measured on the development machine under load, recording
   took 0.5 seconds after a command that wrote 20,000 small files and 2.4 seconds after one
@@ -330,8 +362,8 @@ system stamps files with the server's clock, and there the rule can err in eithe
 
 `commit` records `Committing`, writes, flushes the file system, records `Committed`, and removes
 the workspace. Each file is copied beside its destination and renamed over it. If the process
-dies in between, the workspace refuses new steps and refuses `discard`, and `commit` finishes
-the work when it is run again. Writing is idempotent: it compares what is on disk with what
+dies in between, the workspace refuses new steps and refuses a plain `discard`, and `commit`
+finishes the work when it is run again. Writing is idempotent: it compares what is on disk with what
 should be there and does only what is missing.
 
 A debug build has named crash points. `tests/cli.rs` aborts a commit at six of them: before the
@@ -381,12 +413,19 @@ is committed keeps its modes.
 ### The shell an agent calls lives in the journal
 
 An agent does not hold a terminal open. It makes separate calls, and each `exec` runs one line
-in a jail of its own. The shell that connects them is data. The line runs through a wrapper
-that reports, on a pipe the line itself cannot reach, the directory and the exported variables
-it ended with. The step records them, and the next line starts there. The state belongs to the
-step and not to a process, so `undo` rewinds the shell with the files, and a fork continues
-with a shell of its own. The report is the last thing the wrapper does. A line that is killed,
-or that ends the shell itself with `exit`, reports nothing, and the shell stays as it was.
+in a jail of its own. The shell that connects them is data. The line runs through a wrapper that
+reports the directory and the exported variables it ended with, on a descriptor that is closed
+for the programs the line starts. The step records them, and the next line starts there. The
+state belongs to the step and not to a process, so `undo` rewinds the shell with the files, and
+a fork continues with a shell of its own. The report is the last thing the wrapper does. A line
+that is killed, or that ends the shell itself with `exit`, reports nothing, and the shell stays
+as it was.
+
+The descriptor is kept away from the line so that nothing writes to it by accident. It is no
+secret. bash holds a copy at another number while the line runs, and a line that writes a
+report of its own there and exits sets the directory and the variables of the next line.
+That was tried, and it is what `cd` and `export` do. pirca checks the report's form and
+takes a directory that does not exist as one that is gone.
 
 A captured command reads from `/dev/null`, so a line that waits for input ends instead of
 hanging. Its output goes to two files in the workspace as it arrives, up to 64 MiB a stream.
@@ -760,6 +799,295 @@ call gets no answer. The TypeScript SDK probe takes a race of three lanes back a
 seconds. Measured, three of three lanes recorded that they were stopped, and the next call
 was answered 1.6 seconds after the race began.
 
+### `verify` reads every layer again
+
+The journal is a chain of hashes, and reading it checks the chain. Each step names its layer by
+the hash of the layer's manifest, and the manifest names the hash of every file. Until `verify`
+existed, only `commit` followed that chain down to the files, and only for the paths it was
+about to write. `verify` follows it everywhere. It hashes every file of every layer again and
+compares each layer with what the journal recorded:
+
+```console
+$ pirca verify
+journal  4 records, each holding the hash of the one before
+         the last one hashes to 5fc3ff82713cc9e09e5b4c5be73ccbac17045017d65449b9424f68512dfafa12
+layers   2 of 3 whole
+         step 1: layer id0q1d43 hashes to d6b579e9, and the journal says e3dcd91d
+           calc.py is not what the step wrote
+outputs  3 of 3 whole
+Step 0 is the last one behind main with every layer whole. `pirca goto 0` continues from there.
+```
+
+A journal that lost its last lines still reads as a journal, because nothing in a record says
+that another one follows. So the report prints the hash of the last record. That one value
+stands for the whole file, and someone who kept it can tell the loss.
+
+What a step printed is not hashed. `verify` checks that each stored stream is there and has
+the size the journal recorded.
+
+Measured with a release build on the development machine, `verify` took 66 ms on a session of
+1,000 small steps and 0.96 s on layers that hold 50,000 files.
+
+### A session has no ceiling on its steps
+
+The options of one overlay mount must fit in a page. That is about 440 layers with the names
+pirca gives them, and the kernel takes 500 at the very most. A session of an agent is longer.
+The first version of this document left that as an open question.
+
+When a state has more than 128 layers behind it, pirca combines the older ones into one
+directory, a squash, and the mount gets the squash in their place. A squash holds what the
+view of that state works out from the manifests: for every path, the word of the newest layer
+that says something about it. No file is copied. Every entry is a second name, a hard link,
+for the file in the layer it comes from.
+
+A squash is a cache, and the journal does not know it exists. It is named after the state it
+stands for, every head above that state can mount it, and only a mount reads it. `diff`,
+`commit` and `verify` go on reading the layers. `verify` also compares each squash with what
+its layers hold and removes one that differs. The next command builds it again.
+
+A new squash leaves out the 16 newest layers. A head that goes back that many steps or fewer
+still stands on it, and so does every lane of a race from there.
+
+Two file locks make this safe with no daemon. Whoever builds or removes a squash holds an
+exclusive lock on the directory that holds them all. A command holds a shared lock on the
+squash it runs on for as long as it runs, and a squash that is locked stays.
+
+Commands can see what follows from the hard links. Measured in a jail, a file that an earlier
+step wrote had one link before a squash was built and two after it, and its change time had
+moved to the moment of the build. git keeps change times in its index, so it has to compare
+such a file by content once more. That is how git works and was not timed. What was checked
+is that `git status` gave the same answer before and after. The store also has to be on a
+file system that has hard links.
+
+Measured with a release build, at a load average of 55 to 77. A session of 1,000 steps that
+each write two small files ran through, with one squash on disk at the end. A squash is built
+again from every layer behind it, so its cost follows the number of files the session has
+written. With 50,000 files in the layers, the two steps that built one took 350 ms and
+539 ms, against a median of 27 ms for the steps around them.
+
+### `replay` runs a step again on the state it ran on
+
+The journal says what each command was, where it started, what its shell had exported and
+which state it ran on. That is all it takes to run the command again on that state. `replay`
+does it for the steps behind a head and compares what each command changes this time with the
+layer it left the first time, by their hashes:
+
+```console
+$ pirca replay
+  step  again       time  command
+     1  same        25ms  sed -i 's|sum(xs) / len(xs)|sum(xs) / max(len(xs), 1)|' cal…
+     2  same        41ms  python3 -c "import calc; print(calc.mean([1, 2, 3]))" > mea…
+     3  differs     19ms  date +%s%N > built-at.txt
+          built-at.txt comes out different
+3 steps run again: 2 came out the same, 1 did not. Nothing was recorded.
+```
+
+A step that comes out the same is one whose record explains its files. They are what the
+command makes of the state before it. A step that differs depends on something no state
+holds: the clock, the network, chance. For whoever is about to commit an agent's work, that
+divides the changes into those the journal can produce again and those that have to be taken
+as they are.
+
+Every step runs on the state it first ran on, not on what the replay of the step before it
+left. A difference in one step therefore says nothing about the next.
+
+Nothing is recorded and no state is made. The commands run on a head of their own with an
+empty `/tmp`, and what they write is dropped once it has been compared. The comparison
+follows what the step kept. A step run with `--atomic` kept its files only if it succeeded,
+and the judge of a race kept none, so for those the way the command ended is all there is to
+compare. A step that was stopped before it ended is not run again, because what it had
+changed by then was chance.
+
+The state is the root directory and nothing else. The private home and the toolchain
+directories are as they are now, not as they were when the step ran, so a step that read a
+cache there can differ for that reason alone.
+
+The exit status is 0 when every step came out the same and 1 when one did not.
+
+### A process reads the journal once
+
+A session of 1,000 steps showed every command getting slower as the journal grew. `pirca exec
+true` used 13.3 ms of CPU with one step behind it and 40.9 ms with 1,000. One command folded
+the whole journal several times, once for each thing it needed to know.
+
+A process now keeps the tree it folded and the place where the journal ended. The next read
+checks that the last record it read is still where it was, and reads on from there. If that
+record is not there, the process reads everything again. What a process appends it applies
+to its own tree first, so it never reads its own records back.
+
+After the change the same command uses 10.5 ms and 18.1 ms. `pirca status` with 1,000 steps
+went from 23.0 ms to between 9 and 13 ms. What is left is one whole read for each process,
+about 5 µs a record. These are CPU times of pirca and its children, the least of 8 to 12 runs
+of a release build. The machine stood at a load average of 55 to 90 from other work, and
+there wall time says more about that work than about pirca. For scale, the median step of
+that session took 32 ms of wall time over its first hundred steps and 38 ms over its last
+hundred.
+
+One limit comes with it. A record before the last one that changes while a process runs is
+not seen by that process. The next whole read refuses the journal, and every new process and
+every `verify` makes one.
+
+### Init reports in whole lines
+
+The jail's init and the command's process report to the supervising pirca on one pipe: that
+the command exists, how it ended, or why the jail could not be built. A test failed once on
+the loaded machine with "could not build the jail (R): ", which is two reports run together.
+
+The cause was `writeln!` on a file that has no buffer. It makes one `write` for each piece of
+its format, seven for one line of a failure report. Init and the command's process wrote to
+the same pipe, and a line of one landed between the pieces of a line of the other.
+
+Each line is now put together first and written with one call of at most 4,096 bytes, which
+is as much as the kernel keeps whole on a pipe. The lanes of a race already spoke that way.
+A unit test gives the writer a datagram socket, which hands over the bytes of every call
+separately, and requires one call for each line.
+
+### A second fence for writes
+
+The mount table decides where a command can write, and it is enough when it is right.
+Landlock is for the day it is not: a bind that lost its read-only flag, a mount that landed
+one directory off. It is another part of the kernel and does not look at mounts. It looks at
+the places its rules name, and it refuses to create, change or remove anything that is not
+under one of them.
+
+The rules come from the spec the mounts came from, so there is no second list to keep in
+step with the first:
+
+```text
+a writable bind, a tmpfs, an overlay       everything under it
+/dev/shm                                   everything under it
+the devices in /dev, /dev/pts, /proc       writing to the files that are there
+the command's own input and output         writing to it under its other names,
+                                           /dev/stderr for one
+anything else                              nothing
+```
+
+Init makes the rule set once the root is built, and it comes into force in the command's own
+process, before the system call filter. Any failure other than a kernel without Landlock
+stops the step.
+
+The proof is a seeded fault. In a debug build, `PIRCA_FAULT=binds-lose-read-only` makes every
+read-only bind writable. A test tries six kinds of write on a read-only path. Without the
+fault the mount answers "Read-only file system" to all six. With it Landlock answers
+"Permission denied" to all six, and the real directory is unchanged.
+
+The limits are the kernel's. Rules only add up, so a read-only path inside a writable one, a
+`--ro` directory under the home for example, has its mount and nothing more. For the same
+reason the fence cannot leave `/proc/sys` out of `/proc`. Landlock has no rule for a file's
+mode, owner, attributes or times, so those rest on the mount alone. And reading is not
+fenced: whatever is in the view was put there to be read.
+
+It needs Linux 5.19. Before that a rule could not allow a file to move from one directory to
+another, which every build does, so on an older kernel the fence is not raised and `pirca
+policy` says that the mounts stand alone. From Linux 6.2 cutting a file short is fenced too.
+From 6.12 the same rule set keeps a command that has the host's network from connecting to
+an abstract Unix socket made outside the jail. The display server listens on one.
+
+`pirca exec true` used 10.9 ms of CPU before the fence and 10.5 ms with it. The fence costs
+less than that measurement can tell apart.
+
+### `selftest` tries the jail from the inside
+
+Every line of the table of what the kernel enforces is a claim about a kernel, and the kernel
+that counts is the one pirca runs on. `pirca selftest` opens a workspace on a directory of
+its own inside the store, runs the pirca binary inside the jail as a step, and has it try
+what a jail is there to refuse. Then it throws the workspace away. A second jail, with the
+host's network, tries the abstract socket.
+
+```console
+$ pirca selftest
+pirca 0.1.0 on Linux 7.2.15-4-omarchy x86_64. Each line is something tried from inside a jail on this machine.
+
+the view
+  ok  a file next to the root directory         is not there
+  ok  the home directory                        is a private directory, not the real one
+  ok  the processes of the machine              2 can be seen, and they are the jail's own
+  ok  the network                               is a loopback of its own, and no route leads out
+[...]
+system calls
+  ok  the filter                                is in force
+  ok  changing the mount table                  refused: mount umount2 pivot_root open_tree move_mount
+                                                fsopen fsconfig fsmount fspick mount_setattr
+[...]
+when the command has ended
+  ok  a process it left running                 is gone
+[...]
+All 30 held.
+```
+
+The half that runs inside is harmless where the jail holds and where it does not. A refused
+system call is made with every argument zero, so a call that gets through fails on its
+arguments or does nothing. Files are opened for writing and nothing is written to them. A
+process that is left running ends by itself after a minute.
+
+The table of refused calls is the single list. The filter is assembled from it and `selftest`
+walks it, so a call added to the filter is tried from then on with no further code.
+
+A test that cannot fail proves nothing. In a debug build, `PIRCA_FAULT=no-filter` starts the
+command without the system call filter. `selftest` then marks 11 of its 30 lines with `NO`
+and exits with status 1, and a test requires that. The calls that still read as refused are
+the ones this kernel refuses by itself to a process with no capabilities, loading a module for
+one. `selftest` reports that a call was refused. It cannot say which part of the kernel
+refused it.
+
+A line that this kernel cannot give is marked `--` and never `ok`. Before Linux 6.12 the
+abstract socket is reached, and its line says so.
+
+Measured with a release build at a load average of 54, `selftest` took 137 ms at best and
+190 ms in the median of 9 runs.
+
+`selftest` tries what is on its list. A way out that nobody thought of is not on it.
+
+### Root's commands are root, and nothing more
+
+`selftest` was first run by a caller with uid 0, through `unshare -r`. One line failed: the
+command held every capability of the jail's user namespace. For any other caller the kernel
+takes them away when the command's program starts, because its uid is not 0. A process whose
+uid is 0 gets back whatever its bounding set holds, and nothing had emptied that set. The
+filter still refused the calls that change the mount table, and no way out is known. What was
+false is the statement that a command has no capabilities. Init now empties its bounding set
+and gives up every capability once the root is built, so nothing it starts can be given one.
+
+Reading the jail for the same caller found a second thing. File modes are all that guards
+`/proc/sys` and `/proc/sysrq-trigger`, and modes let root in. The parts of `/proc` that speak
+for the whole machine are now mounted over themselves read-only. bubblewrap does the same, and
+so does runc with the settings Docker gives it. Two files are hidden. `/proc/keys` listed the
+caller's keyrings to any command, six of them in a user namespace like the jail's on the
+development machine. `/proc/timer_list` shows root the pending timers of the whole machine.
+The filter also refuses `syslog`, because a machine that does not restrict the kernel's log
+lets anyone read it.
+
+Only real root can try that cover, and the tests on the development machine do not run as
+root. A test there reads the mount table. `sudo pirca selftest` opens the files themselves,
+and the CI runs it.
+
+Two things stay true when root runs pirca. A command of root reads whatever in the view only
+root may read, `/etc/shadow` for one, and `selftest` marks that line `--`. And pirca reaches
+only what root owns or everyone may use: its user namespace maps one uid, so root's power
+over other users' files does not come along.
+
+### A commit asks before it begins
+
+That last point was tried on a directory the caller does not own, and it showed a trap. The
+commit failed at its first file with "Permission denied", after the journal had recorded
+that it began. The workspace then refused `discard`, because a commit that has begun may
+have written part of the real directory, and `commit` could never finish.
+
+A commit now asks the kernel, before it records anything, whether it may add and remove names in
+every directory that gets a change. It asks with `faccessat2` and `AT_EACCESS`. libc's `access`
+asks for the real uid and leaves the capabilities of the process out. Inside pirca's own user
+namespace a capability is what opens the caller's closed directories, so `access` would say no
+to a directory pirca can write. A directory that pirca cannot write is refused at once with the
+workspace as it was, and whoever opens a workspace there is told when it opens.
+
+What cannot be foreseen still stops a commit in the middle, a disk that fills up for one.
+The error then says so and names two ways on: `commit` again once the cause is gone, or
+`discard --force`, which gives up the rest and leaves what was written.
+
+The same review of what a commit writes found that `status` showed a new file with the
+setuid bit like any other file. A commit writes modes as the jail showed them, so the line
+now says `mode 4755 (setuid)`.
+
 ### One binary crate
 
 The code started as a library with a thin binary. It is now a binary only. A library exports
@@ -782,8 +1110,22 @@ dead code is a warning the day it dies.
 
 ## Open questions and risks
 
-- The mount options of one overlay must fit in a page, which allows about 440 layers. Long
-  sessions need old layers squashed into one. What should the undo horizon be?
+- A squash is built again from every layer behind it, once every 112 steps. With 50,000 files
+  in the layers that took 0.35 to 0.54 s. A squash that adds to the one before it would cost
+  what the newer layers hold.
+- Every command reads the whole journal once, about 5 µs a record. At 10,000 steps that would
+  be 50 ms a command. The figure is arithmetic from the measured rate. No session longer than
+  1,000 steps has been run.
+- With the host's network on a kernel before Linux 6.12, a command can connect to the abstract
+  Unix sockets of the host, and `selftest` reports it. `--net host` also reaches every service
+  that listens on the machine. There is no network between none and all.
+- A step has no limit on memory. A command can take all the machine has.
+- When root runs pirca, a command reads what only root may read in the view, and pirca cannot
+  write a directory that belongs to another user.
+- pirca has run on x86-64 only. The system call numbers and the SHA-256 instructions for
+  aarch64 are in the code and have not run anywhere yet.
+- `selftest` does not try the IPC, UTS and cgroup namespaces, and it cannot try what nobody
+  thought of.
 - A commit does not carry hard links, extended attributes or the holes of sparse files. A file
   with two names in a layer becomes two files.
 - A step that changes the mode of the root directory itself leaves no trace in its layer.
@@ -821,8 +1163,8 @@ dead code is a warning the day it dies.
 
 ## Next implementation step
 
-`replay` and `verify`. `verify` checks the journal's chain of hashes and every layer against
-its manifest. `replay` runs the steps of a head again from the root and compares what each
-one wrote with what the journal recorded. After them come `selftest`, which tries to break
-out of a jail on the machine at hand, the Landlock fence that the table above promises, and
-the squashing of old layers.
+A network that is neither closed nor the host's: a proxy inside the jail's network namespace
+that lets through the names on a list. A limit on memory through control groups, where the
+session delegates them. A squash that adds to the one before it and a checkpoint of the
+folded journal, so that neither cost grows with the session. The judge's output in the answer
+to `race`.

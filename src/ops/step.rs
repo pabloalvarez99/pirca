@@ -132,9 +132,12 @@ impl StepReport {
 ///
 /// The shell that evaluates the line is the one that then reports, on descriptor 3, the
 /// directory and the exported variables it ended with, each terminated by a NUL byte.
-/// Descriptor 3 is closed while the line itself runs. The directory to start in can be gone,
-/// because an earlier line removed it. The line then runs where the shell already is, and
-/// says so.
+/// Descriptor 3 is closed while the line itself runs, so that nothing the line starts writes
+/// to it by accident. It is no secret: bash holds a copy at another number meanwhile, and a
+/// line that writes a report of its own there and exits sets the directory and the variables
+/// of the next line, which `cd` and `export` do as well. The directory to start in can be
+/// gone, because an earlier line removed it. The line then runs where the shell already is,
+/// and says so.
 ///
 /// The report is what the shell does after the line, so a line that is killed, or that calls
 /// `exit`, reports nothing, and the shell's state stays as it was. An `EXIT` trap would

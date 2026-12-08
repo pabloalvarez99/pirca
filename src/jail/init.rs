@@ -359,8 +359,9 @@ fn checked(path: &Path) -> Step<&Path> {
 /// itself read-only, as bubblewrap and runc do.
 const PROC_READ_ONLY: &[&str] = &["sys", "sysrq-trigger", "irq", "bus", "fs", "acpi", "scsi"];
 
-/// Files of `/proc` that say more than a jail should hear: the names of the keys in the
-/// caller's keyrings and, to root, every timer on the machine with the process that set it.
+/// Files of `/proc` that say more than a jail should hear: the caller's keyrings and, to root,
+/// the pending timers of the whole machine. Before Linux 4.11 that second file also named the
+/// process behind each timer.
 const PROC_HIDDEN: &[&str] = &["keys", "timer_list"];
 
 /// The two trees a mount table connects while the root is being built.
