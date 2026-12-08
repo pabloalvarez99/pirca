@@ -3,6 +3,10 @@
 //! The machine these tests run on can be busy, and a busy machine makes pirca start lanes
 //! one at a time. So the tests say what they want from the load gate: `--max-load none`
 //! where lanes must run together, and `--max-load 0` where they must not.
+//!
+//! It can also be small. pirca runs as many lanes at once as the machine has processors,
+//! and a test that needs three lanes together would never end on a machine with two. So
+//! every test gets a number of slots of its own, through `PIRCA_SLOTS`.
 
 mod support;
 
@@ -14,6 +18,13 @@ use support::{text, Sandbox};
 
 /// How long a test waits for something that should take a moment.
 const PATIENCE: Duration = Duration::from_secs(120);
+
+/// A sandbox whose races have more slots than any test has lanes, whatever the machine.
+fn roomy(label: &str) -> Sandbox {
+    let mut sandbox = Sandbox::new(label);
+    sandbox.env.push(("PIRCA_SLOTS", "8".to_string()));
+    sandbox
+}
 
 /// A directory that the lanes of a test and the test itself both see for real. Lanes meet
 /// there, since nothing else a lane writes can reach another lane.
@@ -123,7 +134,7 @@ fn heads(sandbox: &Sandbox) -> Vec<String> {
 
 #[test]
 fn the_first_lane_that_passes_the_judge_becomes_the_next_step() {
-    let sandbox = Sandbox::new("race");
+    let sandbox = roomy("race");
     sandbox.write("notes.txt", "base\n");
     // Every lane writes its number. The judge wants a 2, and leaves a file of its own.
     let output = race(
@@ -199,7 +210,7 @@ fn the_first_lane_that_passes_the_judge_becomes_the_next_step() {
 
 #[test]
 fn when_no_lane_passes_the_head_stays_and_the_lanes_can_still_be_looked_at() {
-    let sandbox = Sandbox::new("race-none");
+    let sandbox = roomy("race-none");
     let output = race(
         &sandbox,
         &[],
@@ -230,7 +241,7 @@ fn when_no_lane_passes_the_head_stays_and_the_lanes_can_still_be_looked_at() {
 
 #[test]
 fn lanes_run_at_the_same_time_and_none_sees_what_another_does() {
-    let sandbox = Sandbox::new("race-together");
+    let sandbox = roomy("race-together");
     sandbox.write("count.txt", "0\n");
     let shared = Shared::of(&sandbox);
     // A lane goes on only when both lanes are running, so two lanes that ran one after the
@@ -250,7 +261,7 @@ fn lanes_run_at_the_same_time_and_none_sees_what_another_does() {
 
 #[test]
 fn the_lanes_that_lost_are_stopped_and_their_steps_stay_in_the_tree() {
-    let sandbox = Sandbox::new("race-stop");
+    let sandbox = roomy("race-stop");
     let shared = Shared::of(&sandbox);
     // Lane 1 ends once the other two are running. They would sleep for five minutes.
     let line = "touch $S/started.$PIRCA_LANE; echo $PIRCA_LANE > who.txt; if [ $PIRCA_LANE = 1 ]; then \
@@ -291,7 +302,7 @@ fn a_busy_machine_runs_one_lane_at_a_time() {
     let one_by_one = "start\nend\nstart\nend\nstart\nend\n";
 
     // No load is under a limit of 0, so the gate is shut whatever this machine is doing.
-    let sandbox = Sandbox::new("race-gate");
+    let sandbox = roomy("race-gate");
     let shared = Shared::of(&sandbox);
     let mut args = shared.options();
     args.extend([
@@ -311,7 +322,7 @@ fn a_busy_machine_runs_one_lane_at_a_time() {
     );
 
     // A machine with one slot does the same, for the other reason.
-    let sandbox = Sandbox::new("race-slots");
+    let sandbox = roomy("race-slots");
     let shared = Shared::of(&sandbox);
     let args = race_args(&shared.options(), &["-n", "3", line]);
     let output = sandbox
@@ -332,7 +343,7 @@ fn a_busy_machine_runs_one_lane_at_a_time() {
 
 #[test]
 fn a_race_that_is_interrupted_stops_every_lane_and_moves_nothing() {
-    let sandbox = Sandbox::new("race-int");
+    let sandbox = roomy("race-int");
     let shared = Shared::of(&sandbox);
     let child = start_race(
         &sandbox,
@@ -369,7 +380,7 @@ fn a_race_that_is_interrupted_stops_every_lane_and_moves_nothing() {
 #[test]
 fn ctrl_c_reaches_the_whole_race_at_once_and_it_still_ends_in_order() {
     use std::os::unix::process::CommandExt;
-    let sandbox = Sandbox::new("race-group");
+    let sandbox = roomy("race-group");
     let shared = Shared::of(&sandbox);
     let args = race_args(
         &shared.options(),
@@ -409,7 +420,7 @@ fn ctrl_c_reaches_the_whole_race_at_once_and_it_still_ends_in_order() {
 
 #[test]
 fn a_supervisor_that_is_killed_takes_its_lanes_along_and_the_next_race_tidies_up() {
-    let sandbox = Sandbox::new("race-kill");
+    let sandbox = roomy("race-kill");
     let shared = Shared::of(&sandbox);
     let mut child = start_race(
         &sandbox,
@@ -447,7 +458,7 @@ fn a_supervisor_that_is_killed_takes_its_lanes_along_and_the_next_race_tidies_up
 
 #[test]
 fn a_lane_starts_where_the_shell_is_and_the_judge_where_the_line_started() {
-    let sandbox = Sandbox::new("race-shell");
+    let sandbox = roomy("race-shell");
     sandbox.write("src/lib.rs", "pub fn f() {}\n");
     sandbox.ok(&["exec", "--root", ".", "cd src && export WHO=someone"]);
     // The line leaves the directory it started in. The judge looks for the line's file by
@@ -471,7 +482,7 @@ fn a_lane_starts_where_the_shell_is_and_the_judge_where_the_line_started() {
 
 #[test]
 fn a_race_can_answer_with_one_json_object() {
-    let sandbox = Sandbox::new("race-json");
+    let sandbox = roomy("race-json");
     let output = race(
         &sandbox,
         &[],
@@ -497,7 +508,7 @@ fn a_race_can_answer_with_one_json_object() {
 
 #[test]
 fn a_race_that_cannot_start_says_why_and_leaves_no_workspace() {
-    let sandbox = Sandbox::new("race-usage");
+    let sandbox = roomy("race-usage");
     assert!(sandbox
         .fails(&["race", "--root", "."], 2)
         .contains("nothing to run. Usage: pirca race [options] LINE"));
@@ -542,7 +553,7 @@ fn a_race_that_cannot_start_says_why_and_leaves_no_workspace() {
 /// squash, at the same moment, and none of them may wait for another to end.
 #[test]
 fn the_lanes_of_a_race_run_together_on_one_squash() {
-    let mut sandbox = Sandbox::new("race-squash");
+    let mut sandbox = roomy("race-squash");
     sandbox.env.push(("PIRCA_SQUASH", "2:1".to_string()));
     let shared = Shared::of(&sandbox);
     let mut opening = vec!["exec".to_string(), "--root".into(), ".".into()];
