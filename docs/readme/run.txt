@@ -1,0 +1,22 @@
+$ pirca exec 'rm -rf *; ls | wc -l'
+pirca: opened a workspace on /var/tmp/pirca-demo/app
+0
+pirca: step 1 exited 0 after 13ms, deleted 2 paths. /var/tmp/pirca-demo/app is untouched.
+$ ls
+calc.py
+test_calc.py
+$ pirca undo
+main moved from step 1 to step 0. A commit would write nothing.
+$ pirca exec "sed -i 's|/ len(prices)|/ max(len(prices), 1)|' calc.py && python3 -B test_calc.py"
+passed
+pirca: step 2 exited 0 after 26ms, wrote 1 file. /var/tmp/pirca-demo/app is untouched.
+$ pirca diff
+diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,2 @@
+ def mean(prices):
+-    return sum(prices) / len(prices)
++    return sum(prices) / max(len(prices), 1)
+$ pirca commit
+committed step 2: wrote 1 path (1 modified) to /var/tmp/pirca-demo/app.
