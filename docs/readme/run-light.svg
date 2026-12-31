@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 526" width="900" height="526" role="img" aria-label="a real session with pirca v0.1.0">
+<rect width="900" height="526" rx="12" fill="#fffdf9"/>
+<path d="M0 12a12 12 0 0 1 12-12h876a12 12 0 0 1 12 12v24H0z" fill="#efe6d8"/>
+<circle cx="22" cy="18" r="5" fill="#a8321a"/><circle cx="40" cy="18" r="5" fill="#f29a3a"/><circle cx="58" cy="18" r="5" fill="#2f6b12"/>
+<text x="450.0" y="23" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,'JetBrains Mono',Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12" fill="#55697c">a real session with pirca v0.1.0</text>
+<g font-family="ui-monospace,SFMono-Regular,'JetBrains Mono',Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14">
+<text x="22" y="62" xml:space="preserve"><tspan fill="#8a4b00" font-weight="700">$ </tspan><tspan fill="#0a2033" font-weight="700">pirca exec 'rm -rf *; ls | wc -l'</tspan></text>
+<text x="22" y="82" xml:space="preserve" fill="#2b445a">pirca: opened a workspace on /var/tmp/pirca-demo/app</text>
+<text x="22" y="102" xml:space="preserve" fill="#2b445a">0</text>
+<text x="22" y="122" xml:space="preserve" fill="#2b445a">pirca: step 1 exited 0 after 13ms, deleted 2 paths. /var/tmp/pirca-demo/app is untouched.</text>
+<text x="22" y="142" xml:space="preserve"><tspan fill="#8a4b00" font-weight="700">$ </tspan><tspan fill="#0a2033" font-weight="700">ls</tspan></text>
+<text x="22" y="162" xml:space="preserve" fill="#2b445a">calc.py</text>
+<text x="22" y="182" xml:space="preserve" fill="#2b445a">test_calc.py</text>
+<text x="22" y="202" xml:space="preserve"><tspan fill="#8a4b00" font-weight="700">$ </tspan><tspan fill="#0a2033" font-weight="700">pirca undo</tspan></text>
+<text x="22" y="222" xml:space="preserve" fill="#2b445a">main moved from step 1 to step 0. A commit would write nothing.</text>
+<text x="22" y="242" xml:space="preserve"><tspan fill="#8a4b00" font-weight="700">$ </tspan><tspan fill="#0a2033" font-weight="700">pirca exec "sed -i 's|/ len(prices)|/ max(len(prices), 1)|' calc.py &amp;&amp; python3 -B</tspan></text>
+<text x="22" y="262" xml:space="preserve" fill="#0a2033" font-weight="700">  test_calc.py"</text>
+<text x="22" y="282" xml:space="preserve" fill="#2b445a">passed</text>
+<text x="22" y="302" xml:space="preserve" fill="#2b445a">pirca: step 2 exited 0 after 26ms, wrote 1 file. /var/tmp/pirca-demo/app is untouched.</text>
+<text x="22" y="322" xml:space="preserve"><tspan fill="#8a4b00" font-weight="700">$ </tspan><tspan fill="#0a2033" font-weight="700">pirca diff</tspan></text>
+<text x="22" y="342" xml:space="preserve" fill="#135a9e">diff --git a/calc.py b/calc.py</text>
+<text x="22" y="362" xml:space="preserve" fill="#2b445a">--- a/calc.py</text>
+<text x="22" y="382" xml:space="preserve" fill="#2b445a">+++ b/calc.py</text>
+<text x="22" y="402" xml:space="preserve" fill="#135a9e">@@ -1,2 +1,2 @@</text>
+<text x="22" y="422" xml:space="preserve" fill="#2b445a"> def mean(prices):</text>
+<text x="22" y="442" xml:space="preserve" fill="#a8321a">-    return sum(prices) / len(prices)</text>
+<text x="22" y="462" xml:space="preserve" fill="#2f6b12">+    return sum(prices) / max(len(prices), 1)</text>
+<text x="22" y="482" xml:space="preserve"><tspan fill="#8a4b00" font-weight="700">$ </tspan><tspan fill="#0a2033" font-weight="700">pirca commit</tspan></text>
+<text x="22" y="502" xml:space="preserve" fill="#2b445a">committed step 2: wrote 1 path (1 modified) to /var/tmp/pirca-demo/app.</text>
+</g>
+</svg>
